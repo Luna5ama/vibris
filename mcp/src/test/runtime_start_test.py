@@ -1,6 +1,8 @@
 """Exercise native startup admission over real MCP stdio and Windows process/port observation."""
 
 import contextlib
+import ctypes
+from ctypes import wintypes
 import json
 import os
 import queue
@@ -103,6 +105,17 @@ def await_condition(predicate, description):
     raise AssertionError(description)
 
 
+def creation_time(process):
+    get_times = ctypes.WinDLL("kernel32", use_last_error=True).GetProcessTimes
+    get_times.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    get_times.restype = wintypes.BOOL
+    created, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
+    if not get_times(process._handle, ctypes.byref(created), ctypes.byref(exited),
+                     ctypes.byref(kernel), ctypes.byref(user)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return (created.dwHighDateTime << 32) | created.dwLowDateTime
+
+
 def run(exe, fixture, root):
     workspace_a = root / "worktree A"
     workspace_b = root / "worktree B"
@@ -127,8 +140,15 @@ def run(exe, fixture, root):
         "game_directory": str(game), "launcher_executable": str(game_exe), "launcher_arguments": arguments,
     }), encoding="utf-8")
     batch = root / "configured restart entry.bat"
+    pre_java_gate = root / "before-java"
+    post_java_gate = root / "after-java"
     batch.write_text(
-        f'@echo off\n"%~dp0java.exe" --port {port} --work-root "%~dp0{state.name}" --gameDir "%~dp0{game.name}"\n',
+        '@echo off\n'
+        f'if defined VIBRIS_FIXTURE_BATCH_GATES (\n  echo ready>"%~dp0{pre_java_gate.name}"\n'
+        '  set /p fixture=\n)\n'
+        f'"%~dp0java.exe" --port {port} --work-root "%~dp0{state.name}" --gameDir "%~dp0{game.name}"\n'
+        f'if defined VIBRIS_FIXTURE_BATCH_GATES (\n  echo ready>"%~dp0{post_java_gate.name}"\n'
+        '  set /p fixture=\n)\n',
         encoding="ascii",
     )
     server_config = game_config / "server.json"
@@ -263,13 +283,73 @@ def run(exe, fixture, root):
             later = assert_success(native.receive(cold_again))
             assert later["launched_by_this_call"] and later["status"]["operational"] and launch_count() == 3
             stop.touch()
-            await_condition(lambda: stop_count() == 3, "second cold start did not stop")
+            await_condition(lambda: stop_count() == 3 and not online(), "second cold start did not stop")
             launch_guard.write_bytes(struct.pack("<Q", int(time.time()) - 3600))
             expired = a.tool(workspace_a, timeout_ms=0)
             assert_error(a.receive(expired), "STARTUP_UNCONFIRMED")
             assert launch_count() == 3
+
+            # A childless external cmd may still be before Java. Once its target has
+            # handshaken, an equally childless cmd stuck in a post-game read is retired.
+            stop.unlink()
+            external = subprocess.Popen(
+                f'"{os.environ["ComSpec"]}" /d /v:off /s /c ""{batch}""',
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                env=dict(os.environ, VIBRIS_FIXTURE_BATCH_GATES="1"), creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            stack.callback(lambda: external.terminate() if external.poll() is None else None)
+            await_condition(pre_java_gate.exists, "external launcher did not reach its pre-Java gate")
+            pre_java = b.tool(workspace_b, timeout_ms=0)
+            assert_error(b.receive(pre_java), "STARTUP_PENDING", "waiting_for_launcher")
+            assert launch_count() == 3
+            external.stdin.write(b"continue\r\n")
+            external.stdin.flush()
+            connected = assert_success(a.receive(a.tool(workspace_a, timeout_ms=10_000)))
+            assert connected["status"]["operational"] and not connected["launched_by_this_call"]
+            stop.touch()
+            await_condition(post_java_gate.exists, "external launcher did not remain at its post-Java gate")
+            stop.unlink()
+            assert external.poll() is None and launch_count() == 4
+
+            # A fresh MCP reads the completion proof. At most one caller starts the replacement.
+            cold_client = client(batch_manifest)
+            cold = cold_client.tool(workspace_b, timeout_ms=10_000)
+            follow = b.tool(workspace_a, timeout_ms=10_000)
+            started = [assert_success(cold_client.receive(cold)), assert_success(b.receive(follow))]
+            assert sum(state["launched_by_this_call"] for state in started) == 1
+            assert started[0]["process_id"] == started[1]["process_id"] and launch_count() == 5
+            assert external.poll() is None
+            stop.touch()
+            await_condition(lambda: stop_count() == 5 and not online(), "replacement runtime did not stop")
+            stop.unlink()
+
+            # Simulate upgrading a deployment with an already verified legacy startup.
+            (game_config / "mcp-start.completed.json").unlink()
+            prior_receipt = int(time.time()) - 3600
+            launch_guard.write_bytes(struct.pack("<Q", prior_receipt))
+            legacy = json.loads(batch_manifest.read_text(encoding="utf-8"))
+            legacy["verified_legacy_startup"] = {
+                "resolved_receipt": prior_receipt,
+                "completed_batches": [[external.pid, creation_time(external) - 1]],
+            }
+            legacy_manifest = root / "upgrade.json"
+            legacy_manifest.write_text(json.dumps(legacy), encoding="utf-8")
+            upgrading = client(legacy_manifest)
+            assert_error(upgrading.receive(upgrading.tool(workspace_a, timeout_ms=0)),
+                         "STARTUP_PENDING", "waiting_for_launcher")
+            assert launch_guard.read_bytes() == struct.pack("<Q", prior_receipt) and launch_count() == 5
+            legacy["verified_legacy_startup"]["completed_batches"][0][1] = creation_time(external)
+            legacy_manifest.write_text(json.dumps(legacy), encoding="utf-8")
+            upgraded = assert_success(upgrading.receive(upgrading.tool(workspace_a, timeout_ms=10_000)))
+            assert upgraded["launched_by_this_call"] and launch_count() == 6 and external.poll() is None
+            stop.touch()
+            await_condition(lambda: stop_count() == 6, "upgrade fixture runtime did not stop")
+            external.stdin.write(b"continue\r\n")
+            external.stdin.close()
+            external.wait(timeout=10)
             print("Verified the deployed restart batch match, concurrent batch startup, timeout/EOF retry, "
-                  "cross-worktree handshake, planned replacement, native launch and unresolved receipt.")
+                  "cross-worktree handshake, planned replacement, native launch, unresolved receipt, "
+                  "childless pre-Java and completed batch gates, and verified legacy receipt reconciliation.")
         finally:
             if launch_count() > stop_count():
                 stop.touch()

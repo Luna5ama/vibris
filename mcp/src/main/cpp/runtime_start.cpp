@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <iphlpapi.h>
 #include <shellapi.h>
+#include <tlhelp32.h>
 #include <wbemidl.h>
 #include <wrl/client.h>
 
@@ -39,6 +40,28 @@ namespace control = ::vibris::control::v2;
 
 constexpr std::wstring_view game_marker = L"-Dvibris.launch.gameDirectory=";
 constexpr std::chrono::seconds pending_timeout{240};
+constexpr std::size_t max_batch_history = 128;
+
+struct BatchIdentity {
+    DWORD pid;
+    std::uint64_t created;
+    bool operator==(const BatchIdentity&) const = default;
+};
+
+std::vector<BatchIdentity> batch_identities(const Json& entries) {
+    if (!entries.is_array() || entries.size() > max_batch_history) {
+        throw std::invalid_argument("Invalid verified restart process list.");
+    }
+    std::vector<BatchIdentity> result;
+    for (const auto& entry : entries) {
+        if (!entry.is_array() || entry.size() != 2 || !entry[0].is_number_unsigned() ||
+            !entry[1].is_number_unsigned() || entry[0] == 0 || entry[0] > UINT32_MAX || entry[1] == 0) {
+            throw std::invalid_argument("Invalid verified restart process identity.");
+        }
+        result.push_back({entry[0].get<DWORD>(), entry[1].get<std::uint64_t>()});
+    }
+    return result;
+}
 
 struct Deployment {
     fs::path game;
@@ -47,10 +70,17 @@ struct Deployment {
     fs::path legacy_restart;
     std::vector<std::wstring> launcher_arguments;
     bool use_configured_restart_entry = false;
+    std::vector<BatchIdentity> verified_legacy_batches;
+    std::uint64_t resolved_legacy_receipt = 0;
 };
 
 fs::path utf8_path(std::string_view value) {
     return fs::path(std::u8string(value.begin(), value.end()));
+}
+
+std::string path_utf8(const fs::path& path) {
+    const auto bytes = path.u8string();
+    return {bytes.begin(), bytes.end()};
 }
 
 fs::path path_field(const Json& json, const char* key) {
@@ -100,7 +130,7 @@ Deployment load_deployment(const fs::path& path) {
         const auto& key = field.key();
         if (key != "game_directory" && key != "launcher_executable" && key != "launcher_arguments" &&
             key != "observed_launcher" && key != "legacy_restart_entry" &&
-            key != "use_configured_restart_entry") {
+            key != "use_configured_restart_entry" && key != "verified_legacy_startup") {
             throw std::invalid_argument("Unexpected startup configuration field.");
         }
     }
@@ -138,6 +168,18 @@ Deployment load_deployment(const fs::path& path) {
         deployment.launcher = configured_restart_batch(deployment);
         deployment.legacy_restart = deployment.launcher;
     }
+    if (json.contains("verified_legacy_startup")) {
+        const auto& legacy = json.at("verified_legacy_startup");
+        if (!deployment.use_configured_restart_entry || !legacy.is_object() || legacy.size() != 2 ||
+            !legacy.at("resolved_receipt").is_number_unsigned()) {
+            throw std::invalid_argument("Invalid legacy startup reconciliation.");
+        }
+        deployment.verified_legacy_batches = batch_identities(legacy.at("completed_batches"));
+        deployment.resolved_legacy_receipt = legacy.at("resolved_receipt").get<std::uint64_t>();
+        if (deployment.verified_legacy_batches.empty() || !deployment.resolved_legacy_receipt) {
+            throw std::invalid_argument("Legacy startup reconciliation requires verified processes and a receipt.");
+        }
+    }
     if (!fs::is_directory(deployment.game / "config" / "vibris")) {
         throw std::invalid_argument("The dedicated game directory is missing config/vibris.");
     }
@@ -153,6 +195,69 @@ public:
     [[nodiscard]] HANDLE get() const { return value_; }
 private:
     HANDLE value_;
+};
+
+std::optional<std::uint64_t> process_creation_time(HANDLE process) {
+    FILETIME created{}, exit{}, kernel{}, user{};
+    if (!process || !GetProcessTimes(process, &created, &exit, &kernel, &user)) return std::nullopt;
+    return (static_cast<std::uint64_t>(created.dwHighDateTime) << 32) | created.dwLowDateTime;
+}
+
+std::optional<BatchIdentity> batch_identity(DWORD pid) {
+    const Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid));
+    const auto created = process_creation_time(process.get());
+    if (!created || WaitForSingleObject(process.get(), 0) != WAIT_TIMEOUT) return std::nullopt;
+    return BatchIdentity{pid, *created};
+}
+
+bool process_may_be_running(DWORD pid) {
+    const Handle process(OpenProcess(SYNCHRONIZE, FALSE, pid));
+    if (!process.get()) return GetLastError() != ERROR_INVALID_PARAMETER;
+    return WaitForSingleObject(process.get(), 0) != WAIT_OBJECT_0;
+}
+
+// The existing launch guard serializes reads and writes of this companion file.
+class BatchHistory final {
+public:
+    explicit BatchHistory(const Deployment& deployment)
+        : path_(deployment.game / "config" / "vibris" / "mcp-start.completed.json"),
+          batch_(path_utf8(deployment.legacy_restart)), legacy_(deployment.verified_legacy_batches) {
+        if (!fs::exists(path_)) return;
+        if (!fs::is_regular_file(fs::symlink_status(path_)) || fs::file_size(path_) > 16384) {
+            throw std::runtime_error("Invalid verified restart history.");
+        }
+        std::ifstream input(path_, std::ios::binary);
+        const auto json = Json::parse(input);
+        if (json.at("batch") == batch_) completed_ = batch_identities(json.at("processes"));
+    }
+
+    [[nodiscard]] bool completed(const BatchIdentity& identity) const {
+        return std::ranges::find(completed_, identity) != completed_.end() ||
+            std::ranges::find(legacy_, identity) != legacy_.end();
+    }
+
+    void confirm(const BatchIdentity& identity) {
+        if (completed(identity)) return;
+        std::erase_if(completed_, [](const auto& old) { return batch_identity(old.pid) != old; });
+        if (completed_.size() >= max_batch_history) throw std::runtime_error("Too many completed restart processes.");
+        completed_.push_back(identity);
+        auto entries = Json::array();
+        for (const auto& entry : completed_) entries.push_back(Json::array({entry.pid, entry.created}));
+        auto temp = path_;
+        temp += L".tmp";
+        std::ofstream output(temp, std::ios::binary | std::ios::trunc);
+        output << Json{{"batch", batch_}, {"processes", std::move(entries)}};
+        output.close();
+        if (!output || !MoveFileExW(temp.c_str(), path_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            throw std::runtime_error("Cannot persist verified restart history.");
+        }
+    }
+
+private:
+    fs::path path_;
+    std::string batch_;
+    const std::vector<BatchIdentity>& legacy_;
+    std::vector<BatchIdentity> completed_;
 };
 
 class LaunchGuard final {
@@ -292,9 +397,9 @@ std::wstring text_property(IWbemClassObject& object, const wchar_t* name) {
     return result;
 }
 
-DWORD process_id(IWbemClassObject& object) {
+DWORD id_property(IWbemClassObject& object, const wchar_t* name) {
     VARIANT value{};
-    if (FAILED(object.Get(L"ProcessId", 0, &value, nullptr, nullptr)) || value.vt != VT_I4) {
+    if (FAILED(object.Get(name, 0, &value, nullptr, nullptr)) || value.vt != VT_I4) {
         VariantClear(&value);
         throw std::runtime_error("Windows process inspection could not read a process ID.");
     }
@@ -343,9 +448,11 @@ JavaIdentity identify_java(const std::wstring& command, const Deployment& deploy
 
 struct ProcessObservation {
     std::vector<DWORD> target_java;
+    DWORD target_java_parent = 0;
+    std::vector<BatchIdentity> restart_batches;
     bool launcher_open = false;
     bool planned_restart = false;
-    bool restart_batch_running = false;
+    bool unidentified_restart_batch = false;
     bool ambiguous = false;
 };
 
@@ -354,7 +461,7 @@ ProcessObservation inspect_processes(const Deployment& deployment) {
     ComPtr<IWbemLocator> locator;
     ComPtr<IWbemServices> services;
     ComPtr<IEnumWbemClassObject> cursor;
-    std::wstring query = L"SELECT Name, ProcessId, ExecutablePath, CommandLine FROM Win32_Process WHERE "
+    std::wstring query = L"SELECT Name, ProcessId, ParentProcessId, ExecutablePath, CommandLine FROM Win32_Process WHERE "
         L"Name='java.exe' OR Name='javaw.exe' OR Name='powershell.exe' OR Name='pwsh.exe' OR Name='cmd.exe'";
     const auto add_launcher_name = [&query](const fs::path& path) {
         if (path.empty()) return;
@@ -402,12 +509,15 @@ ProcessObservation inspect_processes(const Deployment& deployment) {
         }
         const auto command = text_property(*process.Get(), L"CommandLine");
         if (command.empty()) {
-            // An unreadable Java or interpreter could be the target or its restart helper.
-            found.ambiguous = true;
+            // WMI can still return a row for an interpreter that exited during enumeration.
+            // An unreadable live process must still block an unverified launch.
+            found.ambiguous |= process_may_be_running(id_property(*process.Get(), L"ProcessId"));
         } else if (java) {
             const auto identity = identify_java(command, deployment);
-            if (identity == JavaIdentity::target) found.target_java.push_back(process_id(*process.Get()));
-            else if (identity == JavaIdentity::unknown) found.ambiguous = true;
+            if (identity == JavaIdentity::target) {
+                found.target_java.push_back(id_property(*process.Get(), L"ProcessId"));
+                found.target_java_parent = id_property(*process.Get(), L"ParentProcessId");
+            } else if (identity == JavaIdentity::unknown) found.ambiguous = true;
         } else if (command.find(L"VIBRIS_RESTART_PARENT_PID") != std::wstring::npos &&
                    command.find(L"VIBRIS_RESTART_EXECUTABLE") != std::wstring::npos) {
             // Older mods spawn this helper before relinquishing the game. Its environment
@@ -419,13 +529,49 @@ ProcessObservation inspect_processes(const Deployment& deployment) {
             const auto& restart = deployment.legacy_restart.native();
             for (std::size_t i = 0; i + restart.size() <= normalized.size(); ++i) {
                 if (equal_ci(std::wstring_view(normalized).substr(i, restart.size()), restart)) {
-                    found.restart_batch_running = true;
+                    const auto batch = batch_identity(id_property(*process.Get(), L"ProcessId"));
+                    if (batch) found.restart_batches.push_back(*batch);
+                    else found.unidentified_restart_batch = true;
                     break;
                 }
             }
         }
     }
     throw std::runtime_error("Windows process inspection did not finish.");
+}
+
+bool restart_batch_pending(const ProcessObservation& observed, const Deployment& deployment) {
+    if (observed.unidentified_restart_batch) return true;
+    if (observed.restart_batches.empty()) return false;
+    const BatchHistory history(deployment);
+    if (std::ranges::any_of(observed.restart_batches,
+        [&history](const auto& batch) { return !history.completed(batch); })) return true;
+
+    // A childless interpreter is indistinguishable from one about to start Java. Only a
+    // confirmed, still-identical interpreter can be skipped, and only without active work.
+    const Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    if (!Process32FirstW(snapshot.get(), &entry)) throw std::runtime_error("Cannot inspect restart process children.");
+    do {
+        if (equal_ci(entry.szExeFile, L"conhost.exe")) continue;
+        if (std::ranges::any_of(observed.restart_batches,
+            [&entry](const auto& batch) { return entry.th32ParentProcessID == batch.pid; })) return true;
+    } while (Process32NextW(snapshot.get(), &entry));
+    if (GetLastError() != ERROR_NO_MORE_FILES) throw std::runtime_error("Cannot enumerate restart process children.");
+    return false;
+}
+
+bool resolved_legacy_receipt(std::uint64_t receipt, const Deployment& deployment, const ProcessObservation& observed) {
+    constexpr std::uint64_t windows_epoch_seconds = 11'644'473'600;
+    constexpr std::uint64_t ticks_per_second = 10'000'000;
+    const auto now = unix_seconds();
+    if (!receipt || receipt != deployment.resolved_legacy_receipt || receipt > now ||
+        now - receipt < static_cast<std::uint64_t>(pending_timeout.count()) || observed.launcher_open) return false;
+    return std::ranges::any_of(observed.restart_batches, [&](const auto& batch) {
+        return batch.created / ticks_per_second > windows_epoch_seconds + receipt &&
+            std::ranges::find(deployment.verified_legacy_batches, batch) != deployment.verified_legacy_batches.end();
+    });
 }
 
 bool launch_profile(const Deployment& deployment) {
@@ -504,7 +650,8 @@ ToolOutcome RuntimeStart::ensure_online(const Json& arguments) const {
                 const auto receipt = guard.receipt();
                 const auto before = listener(*port);
                 // Retain the process identity across inspection and the Core handshake.
-                const Handle game(before ? OpenProcess(SYNCHRONIZE, FALSE, *before) : nullptr);
+                const Handle game(before ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                    FALSE, *before) : nullptr);
                 const auto observed = inspect_processes(deployment);
                 const auto owner = listener(*port);
                 if (before != owner) {
@@ -536,6 +683,11 @@ ToolOutcome RuntimeStart::ensure_online(const Json& arguments) const {
                             phase = "planned_restart";
                         } else if (response.status().readiness().core_online() &&
                                    response.status().readiness().minecraft_connected()) {
+                            const auto game_created = process_creation_time(game.get());
+                            const auto parent = std::ranges::find(observed.restart_batches, observed.target_java_parent,
+                                &BatchIdentity::pid);
+                            if (game_created && parent != observed.restart_batches.end() && parent->created < *game_created &&
+                                batch_identity(parent->pid) == *parent) BatchHistory(deployment).confirm(*parent);
                             if (receipt) guard.set_receipt(0);
                             return Json{{"phase", "online"}, {"launched_by_this_call", launched_here},
                                 {"process_id", *owner},
@@ -546,7 +698,7 @@ ToolOutcome RuntimeStart::ensure_online(const Json& arguments) const {
                         return ToolFailure{"STARTUP_HANDSHAKE_FAILED",
                             "The dedicated game did not accept the MCP status protocol.", false};
                     }
-                } else if (observed.planned_restart || observed.restart_batch_running) {
+                } else if (observed.planned_restart || restart_batch_pending(observed, deployment)) {
                     if (!receipt) guard.set_receipt(unix_seconds());
                     phase = observed.planned_restart ? "planned_restart" : "waiting_for_launcher";
                 } else if (!observed.target_java.empty()) {
@@ -554,6 +706,11 @@ ToolOutcome RuntimeStart::ensure_online(const Json& arguments) const {
                 } else if (observed.ambiguous) {
                     return ToolFailure{"STARTUP_IDENTITY_UNKNOWN",
                         "A running process could not be ruled out as the dedicated instance or its restart helper.", true};
+                } else if (resolved_legacy_receipt(receipt, deployment, observed)) {
+                    // The deployment owner reconciled this exact old receipt against a later verified boot.
+                    // Clear it under the same guard as online admission, then repeat live checks before launch.
+                    guard.set_receipt(0);
+                    phase = "checking";
                 } else if (const auto now = unix_seconds(); receipt && now >= receipt &&
                            now - receipt >= static_cast<std::uint64_t>(pending_timeout.count())) {
                     return ToolFailure{"STARTUP_UNCONFIRMED",

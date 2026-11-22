@@ -48,6 +48,20 @@ Schema 4 derives `pending`, `artifacts`, and ephemeral `replay_capture` beneath 
 An empty `restart_executable` disables the restart tool; a configured value must resolve to an ordinary file. Relative
 paths resolve from the selected game directory exactly as written.
 
+### Windows on-demand startup
+
+`vibris_ensure_runtime` uses the bridge's local `--startup-config`. When `use_configured_restart_entry` is enabled,
+the batch path must match the dedicated game's `restart_executable`. The bridge confirms a batch only when the game
+that it launched responds to the Core handshake. It remembers the batch PID and creation time beside the startup guard
+so a completed batch waiting in a final `pause` does not block the next start. An unconfirmed batch still blocks while
+Java may be about to start. A confirmed batch with a live child other than its console host also blocks.
+
+For a one-time upgrade, a trusted deployment can provide `verified_legacy_startup` with the exact old
+`resolved_receipt` (the guard's Unix timestamp in seconds) and `completed_batches` (pairs of PID and Windows FILETIME
+creation timestamp). Use this only with a recorded successful boot after that receipt and evidence linking each listed
+batch to its completed launch. The bridge reconciles the expired receipt under its normal lock after checking current
+processes and the port. Fresh or unmatched receipts and unconfirmed startup processes retain their normal behavior.
+
 ## MCP surface
 
 The MCP publishes twelve tools:
