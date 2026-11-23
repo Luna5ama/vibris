@@ -252,6 +252,22 @@ class RuntimeRestorationTest {
     }
 
     @Test
+    void shaderRestorationCanOutlastTheOrdinaryRestorationBudget() throws Exception {
+        Fixture fixture = new Fixture(Duration.ofMillis(25), Duration.ofSeconds(3));
+        Source baseline = fixture.bootstrap();
+        Source candidate = fixture.source("candidate");
+        ReloadResult ok = ReloadResult.success(EffectiveShaderSettings.empty(), List.of());
+        fixture.runtime.reloadOperations.add(token -> CompletableFuture.completedFuture(ok));
+        fixture.runtime.reloadOperations.add(token -> CompletableFuture.supplyAsync(() -> ok,
+            CompletableFuture.delayedExecutor(100, TimeUnit.MILLISECONDS)));
+
+        var terminal = fixture.executor.execute(fixture.mutatingJob(candidate), ignored -> {});
+        assertEquals(ReceiptStatus.RECEIPT_STATUS_OK, terminal.completed().getResult().getRestoration().getStatus());
+        assertEquals(baseline.uuid, fixture.registry.activeUuid());
+        assertFalse(fixture.executor.hasPendingRecovery());
+    }
+
+    @Test
     void timedOutRestorationCancelsTheOperationAndRecoveryWaitsForItsBarrier() throws Exception {
         Fixture fixture = new Fixture(Duration.ofMillis(25));
         Source baseline = fixture.bootstrap();
@@ -310,13 +326,17 @@ class RuntimeRestorationTest {
         }
 
         Fixture(Duration restorationTimeout) throws Exception {
+            this(restorationTimeout, restorationTimeout);
+        }
+
+        Fixture(Duration restorationTimeout, Duration shaderTimeout) throws Exception {
             executor = new RuntimeJobExecutor(
                 runtime,
                 new CoreProbe(),
                 activator,
                 new ArtifactManager(temp.resolve("artifacts")),
                 ServerConfiguration.DEFAULT_MAX_ACTIONS_PER_JOB,
-                restorationTimeout);
+                restorationTimeout, null, null, null, shaderTimeout);
         }
 
         Source bootstrap() throws Exception {

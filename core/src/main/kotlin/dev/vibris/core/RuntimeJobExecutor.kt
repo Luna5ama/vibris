@@ -41,6 +41,7 @@ internal class RuntimeJobExecutor @JvmOverloads constructor(
     replayCaptureRoot: Path? = null,
     replayerRoot: Path? = null,
     bundledReplayJava: Path? = null,
+    private val shaderRestorationTimeout: Duration = Duration.ofMinutes(3),
 ) {
     private val runtime: VibrisRuntimeAdapter = requireNotNull(runtime) { "runtime" }
     private val captures = CaptureJobExecutor(shaderLogs as? ArtifactManager, maxActions)
@@ -55,6 +56,7 @@ internal class RuntimeJobExecutor @JvmOverloads constructor(
     private val compileValidation = CompileValidationJobExecutor(this)
 
     init {
+        require(!shaderRestorationTimeout.isZero && !shaderRestorationTimeout.isNegative)
         require(!restorationTimeout.isZero && !restorationTimeout.isNegative) {
             "restorationTimeout must be positive"
         }
@@ -802,7 +804,7 @@ internal class RuntimeJobExecutor @JvmOverloads constructor(
         }
         val settings = previous.settings ?: return false
         return try {
-            val reload = restoreOperation("shader reload") { cancellation ->
+            val reload = restoreOperation("shader reload", shaderRestorationTimeout) { cancellation ->
                 runtime.reloadVibrisShaderpack(settings.values(), cancellation)
             }
             if (!reload.successful || !settings.hasSameResolvedState(reload.effectiveSettings)) return false
@@ -973,7 +975,7 @@ internal class RuntimeJobExecutor @JvmOverloads constructor(
 
     private fun reloadPreviousSource(): Boolean {
         try {
-            val result = restoreOperation("shader reload") { cancellation ->
+            val result = restoreOperation("shader reload", shaderRestorationTimeout) { cancellation ->
                 runtime.reloadVibrisShaderpack(null, cancellation)
             }
             if (result.successful) activeShaderSettings = result.effectiveSettings
@@ -1194,7 +1196,7 @@ internal class RuntimeJobExecutor @JvmOverloads constructor(
             if (canReusePipeline) {
                 activeShaderSettings = expected.shaderSettings
             } else {
-                val reload = restoreOperation("shader reload") { cancellation ->
+                val reload = restoreOperation("shader reload", shaderRestorationTimeout) { cancellation ->
                     runtime.reloadVibrisShaderpack(expected.shaderSettings!!.values(), cancellation)
                 }
                 check(reload.successful) { "The safe shader source or settings could not be reloaded." }
@@ -1246,10 +1248,11 @@ internal class RuntimeJobExecutor @JvmOverloads constructor(
     @Throws(Exception::class)
     private fun <T> restoreOperation(
         operation: String,
+        timeout: Duration = restorationTimeout,
         start: (CancellationToken) -> CompletionStage<T>,
     ): T {
         val cancellation = CancellationToken.source()
-        return restoreAwait(start(cancellation.token()), cancellation, operation)
+        return restoreAwait(start(cancellation.token()), cancellation, operation, timeout)
     }
 
     @Throws(Failure::class)
@@ -1257,22 +1260,23 @@ internal class RuntimeJobExecutor @JvmOverloads constructor(
         stage: CompletionStage<T>,
         cancellation: CancellationToken.Source? = null,
         operation: String = "runtime restoration",
+        timeout: Duration = restorationTimeout,
     ): T {
-        val timeoutNanos = restorationTimeout.toNanos()
+        val timeoutNanos = timeout.toNanos()
         val deadline = System.nanoTime() + timeoutNanos
         var interrupted = false
         try {
             while (true) {
                 val remaining = deadline - System.nanoTime()
                 if (remaining <= 0) {
-                    throw restorationTimeout(stage, cancellation, operation, null)
+                    throw restorationTimeout(stage, cancellation, operation, timeout, null)
                 }
                 try {
                     return stage.toCompletableFuture().get(remaining, TimeUnit.NANOSECONDS)
                 } catch (_: InterruptedException) {
                     interrupted = true
                 } catch (failure: TimeoutException) {
-                    throw restorationTimeout(stage, cancellation, operation, failure)
+                    throw restorationTimeout(stage, cancellation, operation, timeout, failure)
                 }
             }
         } finally {
@@ -1310,13 +1314,14 @@ internal class RuntimeJobExecutor @JvmOverloads constructor(
         stage: CompletionStage<*>,
         cancellation: CancellationToken.Source?,
         operation: String,
+        budget: Duration,
         cause: TimeoutException?,
     ): Failure {
         cancellation?.cancel()
-        val timeout = if (restorationTimeout.nano == 0) {
-            "${restorationTimeout.seconds} seconds"
+        val timeout = if (budget.nano == 0) {
+            "${budget.seconds} seconds"
         } else {
-            "${restorationTimeout.toMillis()} milliseconds"
+            "${budget.toMillis()} milliseconds"
         }
         val detail = if (cancellation == null) {
             "$operation did not reach a safe point within $timeout. " +
