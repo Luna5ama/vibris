@@ -47,6 +47,7 @@ class VibrisCoreEngine internal constructor(
     replayerRoot: Path? = null,
     bundledReplayJava: Path? = null,
     private val jobActivityObserver: JobActivityObserver = JobActivityObserver.none(),
+    private val gpuAdmission: RuntimeGpuAdmission? = null,
 ) : AutoCloseable {
     private val requests = RequestRegistry<TerminalResult>(
         LIVE_REQUEST_CAPACITY,
@@ -56,8 +57,12 @@ class VibrisCoreEngine internal constructor(
     )
     private val liveJobs = HashMap<String, CoreJob>()
     private val terminalJobs = LinkedHashMap<String, JobSummary>()
+    private var retainingGpuForRecovery = false
     private val scheduler = FairJobScheduler(
-        maxGlobalQueue, ::schedulerChanged, queueIdle = { notifyJobActivity { queueIdle() } },
+        maxGlobalQueue, ::schedulerChanged, queueIdle = {
+            if (!retainingGpuForRecovery) gpuAdmission?.release()
+            notifyJobActivity { queueIdle() }
+        },
     )
     private val probe = CoreProbe()
     private val sources = SourceRegistry(pendingRoot, probe, maxSourceBytes, maxSourceFiles)
@@ -425,12 +430,27 @@ class VibrisCoreEngine internal constructor(
 
     private fun execute(job: CoreJob) {
         var started = false
+        var completed = false
         val metadata = metadata(job)
         val execution = JobActivityObserver.Execution(
             metadata.jobId, metadata.requestId, metadata.workspaceId, metadata.schedulingGroupId,
         )
         try {
             job.awaitReady()
+            val recovering = job.submission.hasRecoverRuntime() && retainingGpuForRecovery
+            if (!retainingGpuForRecovery || recovering) {
+                try {
+                    gpuAdmission?.acquire(job.submission, scheduler.currentTurn(), recovering) {
+                        if (job.cancellation.token().isCancellationRequested()) throw CancellationException()
+                        if (queueTimedOut(job)) throw RuntimeJobExecutor.Failure(
+                            ErrorCode.ERROR_CODE_QUEUE_TIMEOUT, "Job expired waiting for GPU admission.", executor.restorationReceipt())
+                    }
+                } catch (failure: Exception) {
+                    if (failure is InterruptedException || failure is CancellationException || failure is RuntimeJobExecutor.Failure) throw failure
+                    throw RuntimeJobExecutor.Failure(ErrorCode.ERROR_CODE_SERVER_NOT_AVAILABLE,
+                        "GPU admission failed: ${failure.message}", executor.restorationReceipt())
+                }
+            }
             synchronized(this) {
                 if (!liveJobs.containsKey(job.requestId)) return
                 if (queueTimedOut(job)) {
@@ -473,10 +493,15 @@ class VibrisCoreEngine internal constructor(
                 stateChangedLocked("lease-acquired", job.submission.jobId)
             }
             started = true
+            if (job.submission.timingBlockSlot == 1) scheduler.beginTimingWindow()
             notifyJobActivity { executionStarted(execution) }
             probe.jobStarted(job.requestId)
             probe.event(job.requestId, "ACQUIRED_LEASE")
             val terminal = executor.execute(job) { stage -> sendProgress(job, stage) }
+            retainingGpuForRecovery = executor.hasPendingRecovery()
+            if (gpuAdmission?.lost() == true) throw RuntimeJobExecutor.Failure(
+                ErrorCode.ERROR_CODE_SERVER_NOT_AVAILABLE, "GPU ownership was lost during execution.", executor.restorationReceipt())
+            completed = true
             finish(job, terminal, RequestState.COMPLETED, true)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
@@ -508,6 +533,7 @@ class VibrisCoreEngine internal constructor(
                 false,
             )
         } catch (failure: RuntimeJobExecutor.Failure) {
+            retainingGpuForRecovery = executor.hasPendingRecovery() || failure.holdOwnership
             val state = if (failure.code == ErrorCode.ERROR_CODE_CANCELLED) {
                 RequestState.CANCELLED
             } else {
@@ -538,6 +564,7 @@ class VibrisCoreEngine internal constructor(
                     notifyJobActivity { executionFinished(execution) }
                 }
             }
+            if (!retainingGpuForRecovery && (!completed || job.submission.schedulingGroupId.isBlank() || job.submission.timingBlockSlot == 4)) gpuAdmission?.release()
             Thread.interrupted()
             updateMetrics()
         }
@@ -829,6 +856,7 @@ class VibrisCoreEngine internal constructor(
         }
         for (job in jobs) cancel(job.session!!, job.submission.jobId)
         EngineShutdown.close(runtime, disconnectTimer, scheduler, activator)
+        if (!retainingGpuForRecovery) gpuAdmission?.release()
         updateMetrics()
     }
 
@@ -892,6 +920,7 @@ class VibrisCoreEngine internal constructor(
             operation(job),
             job.submission.schedulingGroupId,
             job.acceptedAtUnixMs,
+            job.submission.timingBlockSlot,
         )
 
         private fun worktreeRoot(job: CoreJob): String = job.submission.sourcesList.asSequence()

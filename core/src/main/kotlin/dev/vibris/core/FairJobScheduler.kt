@@ -18,6 +18,10 @@ internal class FairJobScheduler(
     private val worker: Thread
     private var active: ActiveJob? = null
     private var groupTurn: GroupTurn? = null
+    private var turnSequence = 0L
+
+    @Synchronized fun currentTurn(): Long = turnSequence
+    @Synchronized fun beginTimingWindow() { groupTurn?.startedAtNanos = nanoTime() }
     private var queued = 0
     private var peakSize = 0
     private var closed = false
@@ -205,7 +209,7 @@ internal class FairJobScheduler(
         ) {
             turn.continuationDeadlineNanos = saturatedAdd(
                 now,
-                TimeUnit.MILLISECONDS.toNanos(continuationGraceMs),
+                TimeUnit.MILLISECONDS.toNanos(if (metadata.timingBlockSlot in 1..3) TIMING_HANDOFF_MS else continuationGraceMs),
             )
         } else {
             groupTurn = null
@@ -251,6 +255,7 @@ internal class FairJobScheduler(
     }
 
     private fun beginGroupTurn(metadata: JobMetadata, now: Long) {
+        turnSequence++
         groupTurn = metadata.schedulingGroupId.takeIf(String::isNotBlank)?.let {
             GroupTurn(metadata.workspaceId, it, now, 1, 0)
         }
@@ -329,6 +334,7 @@ internal class FairJobScheduler(
         val operation: String,
         val schedulingGroupId: String,
         val queuedAtUnixMs: Long,
+        val timingBlockSlot: Int = 0,
     )
 
     @JvmRecord
@@ -353,7 +359,7 @@ internal class FairJobScheduler(
     private data class GroupTurn(
         val workspaceId: String,
         val schedulingGroupId: String,
-        val startedAtNanos: Long,
+        var startedAtNanos: Long,
         var jobsStarted: Int,
         var continuationDeadlineNanos: Long,
     )
@@ -363,6 +369,7 @@ internal class FairJobScheduler(
         const val MAX_CONSECUTIVE_GROUP_JOBS = 4
         const val MAX_GROUP_TURN_DURATION_MS = 120_000L
         const val CONTINUATION_GRACE_MS = 500L
+        const val TIMING_HANDOFF_MS = 5_000L
 
         private fun requireMetadata(metadata: JobMetadata) {
             requireId(metadata.requestId, "request ID")

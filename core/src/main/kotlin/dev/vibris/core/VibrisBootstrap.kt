@@ -277,7 +277,7 @@ class VibrisBootstrap private constructor(
                 }
                 link.prepare()
                 pendingSources.prepare()
-                service = VibrisControlService(configuration, runtime, link, restartHandler, jobActivityObserver)
+                service = VibrisControlService(configuration, runtime, link, restartHandler, jobActivityObserver, RuntimeGpuAdmission.discover())
                 val listener = listenerFactory.start(configuration.address, service)
                 return VibrisBootstrap(service, pendingSources, listener, true, paths.pendingShadersRoot)
             } catch (exception: Exception) {

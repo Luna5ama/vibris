@@ -468,6 +468,8 @@ message JobSpec {
     string preset_sha256 = 8;
     string scheduling_group_id = 9;
     bool unfreeze_world = 10;
+    // 1..4 for a predeclared paired timing round, zero for independent jobs.
+    uint32 timing_block_slot = 11;
     oneof workload {
         ActionSequence action_sequence = 20;
         MatrixRequest matrix = 21;

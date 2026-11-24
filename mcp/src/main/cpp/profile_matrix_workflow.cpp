@@ -523,6 +523,8 @@ Json benchmark_steps(const Json& arguments, std::string_view job_id, const std::
 	Json result = Json::array();
 	for (const auto& item : paired_benchmark_plan(arguments)) {
 		auto nested = paired_benchmark_profile_arguments(arguments, item, job_id, warmup);
+		nested["__vibris_timing_block"] = item.phase + "-r" + std::to_string(item.round);
+		nested["__vibris_timing_slot"] = item.slot;
 		if (arguments.contains("__vibris_scene_context")) {
 			nested["__vibris_scene_context"] = arguments.at("__vibris_scene_context");
 		}

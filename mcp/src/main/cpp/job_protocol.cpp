@@ -584,7 +584,12 @@ proto::ClientMessage JobProtocol::request(const std::string_view tool_name, cons
     job->set_job_id(request_id);
     job->set_preset_id(arguments.value("preset_id", std::string{}));
     job->set_unfreeze_world(arguments.value("unfreeze_world", false));
-    job->set_scheduling_group_id(arguments.value("__vibris_workflow_id", std::string{}));
+    auto group = arguments.value("__vibris_workflow_id", std::string{});
+    if (arguments.contains("__vibris_timing_block")) {
+        group += "/" + arguments.at("__vibris_timing_block").get<std::string>();
+        job->set_timing_block_slot(arguments.at("__vibris_timing_slot").get<unsigned>());
+    }
+    job->set_scheduling_group_id(group);
     if (const auto preset = arguments.find("__vibris_preset");
         preset != arguments.end() && preset->is_object()) {
         job->set_preset_sha256(preset->value("preset_sha256", std::string{}));

@@ -479,6 +479,12 @@ job_ids, recipe or keep_latest is required; dry_run previews selection without d
 Time-only pruning also removes old local analysis directories, with keep_latest applied separately.
 The response lists selected/deleted manifests, byte totals and failures. Linked analysis trees are not followed.
 
+## GPU admission on a shared host
+
+A managed game discovers `vela-resource` on its PATH at startup. Set `VELA_GPU_PROVIDER` to select the executable explicitly. Standalone installations without a provider continue to use the local runtime queue. A configured provider failure is reported on the job before it starts.
+
+The Core worker acquires the machine GPU before warmup. Screenshots and content checks can share a window. GPU metrics, Nsight traces and benchmark jobs acquire an exclusive window through restoration. The paired benchmark MCP marks the four arms of each comparison or control round. If an arm loses that window, the round fails and needs a complete rerun. The dedicated Windows GPU priority policy still applies to the running job. For an existing outer exclusive launcher, pass its actual lease in `VELA_GPU_PARENT_TICKET`; the provider verifies identity and remaining duration.
+
 ## Build and delivery
 
 Use the repository Gradle/CMake builds, then run `tools/build-delivery.ps1` and `tools/package-delivery.ps1` when a
