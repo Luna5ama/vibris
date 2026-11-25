@@ -97,7 +97,7 @@ fun String.normalizeVulkanGlslForOpenGL(): String {
         .joinToString(System.lineSeparator())
 }
 
-private fun compileComputeProgram(source: String, sourcePath: Path): Int {
+internal fun compileComputeProgram(source: String, sourcePath: Path): Int {
     val shader = glCreateShader(GL_COMPUTE_SHADER)
     glShaderSource(shader, source)
     glCompileShader(shader)

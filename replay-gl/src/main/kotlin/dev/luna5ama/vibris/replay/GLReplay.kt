@@ -17,59 +17,37 @@ import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.io.path.exists
+import kotlin.io.path.Path
 import kotlin.time.DurationUnit
 import kotlin.time.measureTime
 
 lateinit var glCapabilities: GLCapabilities
 
 fun main(args: Array<String>) {
+    if (args.firstOrNull() == "--bench") {
+        require(args.size == 3) { "Usage: --bench <case.json> <output-directory>" }
+        runComputeBench(Path(args[1]), Path(args[2]))
+        return
+    }
     val options = parseReplayCliOptions(args)
     val capturePath = options.capturePath
     check(capturePath.exists()) { "Capture file does not exist: $capturePath" }
     println("Loading OpenGL replay capture from $capturePath")
 
-        val replayFrames = options.frameLimit
+    val replayFrames = options.frameLimit
 
-    MemoryStack {
-        // region Init GLFW
-        val window = run {
-            println("Initializing GLFW/OpenGL context")
-            glfwInit()
-            GLFWErrorCallback.createPrint(System.err).set()
-
-            glfwDefaultWindowHints()
-            glfwWindowHint(GLFW_CLIENT_API, GLFW_OPENGL_API)
-            glfwWindowHint(GLFW_CONTEXT_CREATION_API, GLFW_NATIVE_CONTEXT_API)
-            glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4)
-            glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 6)
-            glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE)
-            glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, 1)
-            glfwWindowHint(GLFW_OPENGL_DEBUG_CONTEXT, 0)
-            glfwWindowHint(GLFW_DOUBLEBUFFER, GLFW_TRUE)
-            glfwWindowHint(GLFW_SAMPLES, 0)
-            glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE)
-            val width = 800
-            val height = 600
-            glfwCreateWindow(width, height, "vibris OpenGL", 0L, 0L)
-        }
-        // endregion
-
+    withHiddenGlContext { window ->
         var focused = true
         glfwSetWindowFocusCallback(window) { _, focus ->
             focused = focus
         }
 
-        glfwMakeContextCurrent(window)
         glfwSwapInterval(1)
-
-        runCatching { GL.create() }
-        glCapabilities = GL.createCapabilities()
-        println("OpenGL context ready")
 
         println("Loading capture resources")
         val captureData: CaptureData
         measureTime {
-            captureData=  CaptureData.load(capturePath)
+            captureData = CaptureData.load(capturePath)
         }.also {
             println("%.2f ms".format(it.toDouble(DurationUnit.MILLISECONDS)))
         }
@@ -108,17 +86,44 @@ fun main(args: Array<String>) {
             replayInstance.destroy()
         }
 
-        println("Destroying OpenGL context")
-        GL.destroy()
-        println("Destroying GLFW window")
-        glfwFreeCallbacks(window)
-        glfwDestroyWindow(window)
+        println("OpenGL replay finished")
+    }
+}
 
-        if (replayFrames == null) {
-            println("Terminating GLFW")
+internal fun <T> withHiddenGlContext(block: (Long) -> T): T {
+    val callback = GLFWErrorCallback.createPrint(System.err)
+    val previous = glfwSetErrorCallback(callback)
+    try {
+        check(glfwInit()) { "Failed to initialize GLFW" }
+        try {
+            glfwDefaultWindowHints()
+            glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4)
+            glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 6)
+            glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE)
+            glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GLFW_TRUE)
+            glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE)
+            val window = glfwCreateWindow(800, 600, "vibris OpenGL", 0L, 0L)
+            check(window != 0L) { "Failed to create an OpenGL 4.6 context" }
+            try {
+                glfwMakeContextCurrent(window)
+                if (GL.getFunctionProvider() == null) GL.create()
+                glCapabilities = GL.createCapabilities()
+                try {
+                    return MemoryStack { block(window) }
+                } finally {
+                    GL.setCapabilities(null)
+                    GL.destroy()
+                }
+            } finally {
+                glfwFreeCallbacks(window)
+                glfwDestroyWindow(window)
+            }
+        } finally {
             glfwTerminate()
         }
-        println("OpenGL replay finished")
+    } finally {
+        glfwSetErrorCallback(previous)
+        callback.free()
     }
 }
 

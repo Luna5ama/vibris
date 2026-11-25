@@ -1,5 +1,6 @@
 plugins {
     id("buildsrc.convention.kotlin-jvm")
+    alias(libs.plugins.kotlinxSerialization)
     alias(libs.plugins.jarOptimizer)
 }
 
