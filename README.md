@@ -136,6 +136,11 @@ clear color in a second, untimed dispatch. A valid zero or one passes this check
 at the run root. Each variant has the same three files under `variant-1`, `variant-2` and so on.
 `comparison.json` maps names to those directories, checks exact output bytes and reports the median
 of candidate/baseline GPU-time ratios paired by round. A zero baseline duration makes the ratio null.
+For short dispatches, the same file also reports `medianBlockRatioToBaseline`. It sums each shader's
+GPU time over the same 16 consecutive rounds (eight forward/reverse pairs), then takes the median
+of those block ratios. This exposes differences hidden by ties at the GPU clock's resolution.
+`completeRatioBlocks` counts full blocks. A partial tail is retained in the raw samples. The block
+ratio is null if there is no complete block or a block has zero total baseline time.
 Coverage and byte equality answer different questions when the expected output contains zeros.
 
 ## Iris MCP integration

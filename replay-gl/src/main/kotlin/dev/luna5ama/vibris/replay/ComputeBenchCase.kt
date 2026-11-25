@@ -94,4 +94,7 @@ internal data class BenchComparison(
     val p95Ns: Double,
     val medianRatioToBaseline: Double?,
     val identicalToBaseline: Boolean,
+    val ratioBlockRounds: Int,
+    val completeRatioBlocks: Int,
+    val medianBlockRatioToBaseline: Double?,
 )

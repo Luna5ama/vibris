@@ -28,6 +28,28 @@ private fun percentile(sorted: DoubleArray, fraction: Double): Double {
     return sorted[lower] + (sorted[ceil(position).toInt()] - sorted[lower]) * (position - lower)
 }
 
+private const val RATIO_BLOCK_ROUNDS = 16
+
+internal fun medianPairedTimeRatio(baseline: LongArray, candidate: LongArray, roundsPerBlock: Int): Double? {
+    require(candidate.size == baseline.size && roundsPerBlock > 0)
+    val blocks = baseline.size / roundsPerBlock
+    if (blocks == 0) return null
+    val ratios = DoubleArray(blocks)
+    for (block in ratios.indices) {
+        var baselineNs = 0.0
+        var candidateNs = 0.0
+        val start = block * roundsPerBlock
+        for (i in start until start + roundsPerBlock) {
+            baselineNs += baseline[i]
+            candidateNs += candidate[i]
+        }
+        if (baselineNs == 0.0) return null
+        ratios[block] = candidateNs / baselineNs
+    }
+    ratios.sort()
+    return percentile(ratios, 0.5)
+}
+
 private class BenchPass(val name: String, val path: Path, val source: String, samples: Int) {
     private var program = 0
     private var target = 0
@@ -185,12 +207,12 @@ internal fun runComputeBench(casePath: Path, outputDirectory: Path) {
             destination.resolve("expanded.comp.glsl").writeText(passes[index].source)
             destination.resolve("result.json").writeText(benchJson.encodeToString(result))
             val baseTimes = baseline.result.elapsedNs
-            val ratio = if (baseTimes.any { it == 0L }) null else {
-                val ratios = DoubleArray(baseTimes.size) { result.elapsedNs[it].toDouble() / baseTimes[it] }
-                percentile(ratios.apply { sort() }, 0.5)
-            }
-            BenchComparison(passes[index].name, relative, result.medianNs, result.p95Ns, ratio,
-                image.contentEquals(baseline.pixels))
+            BenchComparison(
+                passes[index].name, relative, result.medianNs, result.p95Ns,
+                medianPairedTimeRatio(baseTimes, result.elapsedNs, 1), image.contentEquals(baseline.pixels),
+                RATIO_BLOCK_ROUNDS, baseTimes.size / RATIO_BLOCK_ROUNDS,
+                medianPairedTimeRatio(baseTimes, result.elapsedNs, RATIO_BLOCK_ROUNDS),
+            )
         }
         if (passes.size > 1) staging.resolve("comparison.json").writeText(benchJson.encodeToString(comparisons))
         Files.move(staging, directory)
