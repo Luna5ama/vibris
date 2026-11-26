@@ -509,9 +509,11 @@ ProcessObservation inspect_processes(const Deployment& deployment) {
         }
         const auto command = text_property(*process.Get(), L"CommandLine");
         if (command.empty()) {
-            // WMI can still return a row for an interpreter that exited during enumeration.
-            // An unreadable live process must still block an unverified launch.
-            found.ambiguous |= process_may_be_running(id_property(*process.Get(), L"ProcessId"));
+            // MinecraftRestartLauncher uses Windows PowerShell (powershell.exe). PowerShell 7
+            // can only be a configured launcher (checked above) or a separately marked helper.
+            if (!equal_ci(name, L"pwsh.exe")) {
+                found.ambiguous |= process_may_be_running(id_property(*process.Get(), L"ProcessId"));
+            }
         } else if (java) {
             const auto identity = identify_java(command, deployment);
             if (identity == JavaIdentity::target) {
