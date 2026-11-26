@@ -2,7 +2,10 @@
 
 #include <atomic>
 #include <filesystem>
+#include <memory>
 #include <string>
+
+#include <grpcpp/channel.h>
 
 #include "tool_registry.hpp"
 
@@ -12,11 +15,13 @@ class RuntimeStart final {
 public:
     RuntimeStart(std::string address, std::filesystem::path deployment);
     [[nodiscard]] ToolOutcome ensure_online(const Json& arguments) const;
+    [[nodiscard]] std::shared_ptr<grpc::Channel> channel() const { return channel_; }
     void interrupt() noexcept { interrupted_.store(true); }
 
 private:
     std::string address_;
     std::filesystem::path deployment_;
+    std::shared_ptr<grpc::Channel> channel_;
     std::atomic_bool interrupted_ = false;
 };
 

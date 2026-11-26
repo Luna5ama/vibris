@@ -174,7 +174,7 @@ void GrpcClient::Impl::ensure_stub_locked() {
     if (stub_) {
         return;
     }
-    channel_ = grpc::CreateChannel(options_.target, grpc::InsecureChannelCredentials());
+    channel_ = options_.channel ? options_.channel : grpc::CreateChannel(options_.target, grpc::InsecureChannelCredentials());
     stub_ = proto::VibrisControl::NewStub(channel_);
 }
 

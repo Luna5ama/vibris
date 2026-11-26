@@ -251,6 +251,9 @@ def run(exe, fixture, root):
             assert first_online["status"]["operational"] and launch_count() == 1
             assert launch_guard.read_bytes() == bytes(8)
 
+            # The same client reported SERVER_OFFLINE before the cold start.
+            status_id = a.tool(workspace_a, "vibris_get_status")
+            assert assert_success(a.receive(status_id))["operational"]
             status_id = b.tool(workspace_b, "vibris_get_status")
             status = assert_success(b.receive(status_id))
             assert status["operational"] and status["workspace_id"] == second_online["workspace_id"]

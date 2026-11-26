@@ -615,7 +615,14 @@ ToolFailure pending(std::string phase) {
 } // namespace
 
 RuntimeStart::RuntimeStart(std::string address, fs::path deployment)
-    : address_(std::move(address)), deployment_(std::move(deployment)) {}
+    : address_(std::move(address)), deployment_(std::move(deployment)) {
+    if (!deployment_.empty() && loopback_port(address_)) {
+        grpc::ChannelArguments args;
+        args.SetInt(GRPC_ARG_ENABLE_HTTP_PROXY, 0);
+        args.SetInt(GRPC_ARG_MAX_RECONNECT_BACKOFF_MS, 1000);
+        channel_ = grpc::CreateCustomChannel(address_, grpc::InsecureChannelCredentials(), args);
+    }
+}
 
 ToolOutcome RuntimeStart::ensure_online(const Json& arguments) const {
     if (deployment_.empty()) {
@@ -636,10 +643,7 @@ ToolOutcome RuntimeStart::ensure_online(const Json& arguments) const {
 
     const auto deadline = std::chrono::steady_clock::now() +
         std::chrono::milliseconds(arguments.value("timeout_ms", 45'000));
-    grpc::ChannelArguments channel;
-    channel.SetInt(GRPC_ARG_ENABLE_HTTP_PROXY, 0);
-    auto stub = control::VibrisControl::NewStub(
-        grpc::CreateCustomChannel(address_, grpc::InsecureChannelCredentials(), channel));
+    auto stub = control::VibrisControl::NewStub(channel_);
     std::string phase = "checking";
     bool launched_here = false;
     do {

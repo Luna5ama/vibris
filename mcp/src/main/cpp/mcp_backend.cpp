@@ -125,10 +125,12 @@ class McpBackend::Impl final {
 private:
     class WorkspaceRuntime final {
     public:
-        WorkspaceRuntime(WorkspaceBinding binding, std::string workspace_id, std::string server_address)
+        WorkspaceRuntime(WorkspaceBinding binding, std::string workspace_id, std::string server_address,
+            std::shared_ptr<grpc::Channel> startup_channel)
             : binding_(std::move(binding)),
               workspace_id_(std::move(workspace_id)),
               server_address_(std::move(server_address)),
+              startup_channel_(std::move(startup_channel)),
               process_id_(detail::generate_uuid()),
               source_handler_(binding_.root),
               artifact_link_(binding_.root, workspace_id_),
@@ -615,6 +617,7 @@ private:
                     .process_instance_uuid = process_id_,
                     .pending_request_limit = pending_limit,
                     .unary_deadline = unary_wait,
+                    .channel = startup_channel_,
                 });
                 grpc_->start();
                 used_client_ = true;
@@ -646,6 +649,7 @@ private:
         WorkspaceBinding binding_;
         std::string workspace_id_;
         std::string server_address_;
+        std::shared_ptr<grpc::Channel> startup_channel_;
         std::string process_id_;
         SourceHandler source_handler_;
         WorkspaceArtifactLink artifact_link_;
@@ -714,7 +718,7 @@ private:
             if (fs::equivalent(root, binding.root, error) && !error) return *runtime;
         }
         auto runtime = std::make_unique<WorkspaceRuntime>(
-            binding, WorkspaceIdentityStore(binding.identity_path).load_or_create(), server_address_);
+            binding, WorkspaceIdentityStore(binding.identity_path).load_or_create(), server_address_, startup_.channel());
         if (waits_interrupted_) runtime->interrupt_waits();
         auto* const result = runtime.get();
         workspaces_.emplace(binding.root, std::move(runtime));

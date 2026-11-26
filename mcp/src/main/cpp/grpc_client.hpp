@@ -20,6 +20,7 @@ struct GrpcClientOptions {
     std::size_t pending_request_limit = 256;
     std::chrono::milliseconds reconnect_delay{100};
     std::chrono::milliseconds unary_deadline{5000};
+    std::shared_ptr<grpc::Channel> channel{};
 };
 
 struct GrpcClientStats {
