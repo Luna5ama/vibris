@@ -28,7 +28,14 @@ class GlReadbackQueue @JvmOverloads constructor(
     }
 
     private class Slot(val buffer: Int, val size: Int, val mapping: ByteBuffer)
-    private data class Transfer(val slot: Slot, val fence: Long, val complete: (Throwable?) -> Unit)
+    private class Transfer(
+        val slot: Slot,
+        val fence: Long,
+        val cancellation: CancellationToken,
+        val complete: (Throwable?) -> Unit,
+    ) {
+        var abandoned = false
+    }
 
     private val free = ArrayList<Slot>()
     private val pending = ArrayDeque<Transfer>()
@@ -63,7 +70,7 @@ class GlReadbackQueue @JvmOverloads constructor(
             val fence = GL32C.glFenceSync(GL32C.GL_SYNC_GPU_COMMANDS_COMPLETE, 0)
             check(fence != 0L) { "Could not create GPU readback fence" }
             needsFlush = true
-            pending.addLast(Transfer(slot, fence) { error ->
+            pending.addLast(Transfer(slot, fence, cancellation) { error ->
                 if (error != null) {
                     result.completeExceptionally(error)
                 } else {
@@ -105,6 +112,12 @@ class GlReadbackQueue @JvmOverloads constructor(
             GL11C.glFlush()
             needsFlush = false
         }
+        val cancelled = pending.filter { !it.abandoned && it.cancellation.isCancellationRequested() }
+        for (transfer in cancelled) {
+            // Nothing has read the mapping yet. The action can settle but the GPU still owns the slot.
+            transfer.abandoned = true
+            transfer.complete(CancellationException("GPU readback was cancelled"))
+        }
         while (true) {
             val transfer = pending.firstOrNull()
             if (transfer == null) {
@@ -123,10 +136,12 @@ class GlReadbackQueue @JvmOverloads constructor(
             pending.removeFirst()
             GL32C.glDeleteSync(transfer.fence)
             if (status == GL32C.GL_ALREADY_SIGNALED || status == GL32C.GL_CONDITION_SATISFIED) {
-                transfer.complete(null)
+                if (transfer.abandoned) recycle(transfer.slot) else transfer.complete(null)
             } else {
                 discard(transfer.slot)
-                transfer.complete(IllegalStateException("GPU readback fence failed: " + status))
+                if (!transfer.abandoned) {
+                    transfer.complete(IllegalStateException("GPU readback fence failed: " + status))
+                }
             }
         }
     }
@@ -134,9 +149,13 @@ class GlReadbackQueue @JvmOverloads constructor(
     private fun reclaim() {
         while (true) {
             val slot = completed.poll() ?: return
-            inFlight -= slot.size
-            free.add(slot)
+            recycle(slot)
         }
+    }
+
+    private fun recycle(slot: Slot) {
+        inFlight -= slot.size
+        free.add(slot)
     }
 
     private fun acquire(size: Int): Slot {

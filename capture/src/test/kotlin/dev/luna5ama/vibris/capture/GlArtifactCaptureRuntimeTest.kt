@@ -265,12 +265,11 @@ class GlArtifactCaptureRuntimeTest {
                     }
                     cancelled.cancel()
                     val deadline = now() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10)
-                    while (!rejected.isDone) {
-                        queue.poll()
-                        check(now() < deadline)
-                        Thread.sleep(1)
-                    }
+                    queue.poll()
                     assertTrue(rejected.isCompletedExceptionally)
+                    // The caller settles before GPU ownership ends. Drain the fixture before reusing its only slot.
+                    org.lwjgl.opengl.GL11C.glFinish()
+                    queue.poll()
                     val single = GlArtifactCapture.readBufferAsync(queue, buffer, token) { it.remaining() }.toCompletableFuture()
                     while (!single.isDone) {
                         queue.poll()
