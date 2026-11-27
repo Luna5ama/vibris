@@ -39,6 +39,14 @@ final class MinecraftVibrisCapture {
 			target -> resolve(target, finalFramebuffer));
 	}
 
+	CompletionStage<CaptureResult> captureAsync(
+		CapturePlan plan, ArtifactSink sink, long frameId, CancellationToken cancellation
+	) {
+		int finalFramebuffer = ((GpuTextureInterface) minecraft.getMainRenderTarget().getColorTexture()).iris$getGlId();
+		return GlCapturePlanExecutor.captureAsync(IrisVibrisLifecycle.READBACKS, plan, sink, frameId,
+			cancellation, target -> resolve(target, finalFramebuffer));
+	}
+
 	CompletionStage<CapturePlan.AfterPassReceipt> captureAfterPass(
 		CapturePlan.AfterPassRequest request,
 		ArtifactSink sink,

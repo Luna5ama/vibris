@@ -171,8 +171,8 @@ public final class MinecraftVibrisRuntimeHost implements VibrisRuntimeHost {
 			@Override public float shaderTimeSeconds() {
 				return ((TimerAccess) (Object) SystemTimeUniforms.TIMER).vibris$getFrameTimeCounter();
 			}
-			@Override public CaptureResult capture(int offset, long frameId) {
-				return MinecraftVibrisRuntimeHost.this.capture(plans.get(offset), sink, frameId, cancellation);
+			@Override public CompletionStage<CaptureResult> capture(int offset, long frameId, CancellationToken token) {
+				return MinecraftVibrisRuntimeHost.this.captureAsync(plans.get(offset), sink, frameId, token);
 			}
 			@Override public void restore() {
 				try {
@@ -191,7 +191,9 @@ public final class MinecraftVibrisRuntimeHost implements VibrisRuntimeHost {
 		} catch (Throwable failure) { time.close(); throw failure; }
 		cameraMotion = session;
 		session.result().whenComplete((ignored, failure) -> {
-            if (cameraMotion == session) cameraMotion = null;
+            Runnable release = () -> { if (cameraMotion == session) cameraMotion = null; };
+            if (isClientThread()) release.run();
+            else minecraft.execute(release);
             if (failure != null) VibrisClient.LOGGER.warn("Vibris camera motion terminated with an error", failure);
         });
 		pollCameraMotion(session);
@@ -785,10 +787,15 @@ public final class MinecraftVibrisRuntimeHost implements VibrisRuntimeHost {
 
 		DeterministicTemporalCaptureScheduler.ScheduledCapture scheduled;
 		try {
-			scheduled = scheduler.schedule(
+			scheduled = scheduler.scheduleAsync(
 				request.warmupFrames(),
 				cancellation,
-				frameId -> capture(plan, sink, frameId, cancellation));
+				frameId -> {
+					CompletionStage<CaptureResult> readback = captureAsync(plan, sink, frameId, cancellation);
+					// The GPU snapshot is already ordered before the next frame; only output remains.
+					closeCaptureScope(captureScopes);
+					return readback;
+				});
 		} catch (Throwable failure) {
 			Throwable cleanupFailure = closeCaptureScope(captureScopes);
 			completeRejectedBeforeSchedule(
@@ -1041,23 +1048,32 @@ public final class MinecraftVibrisRuntimeHost implements VibrisRuntimeHost {
 		return DeterministicTemporalCaptureOutcome.FailureKind.OPERATION_FAILED;
 	}
 
-	private record CaptureScopes(
-		DeterministicParticleAnimation.Scope particles,
-		VibrisTime.Scope time
-	) implements AutoCloseable {
+	private static final class CaptureScopes implements AutoCloseable {
+		private final DeterministicParticleAnimation.Scope particles;
+		private final VibrisTime.Scope time;
+		private boolean restored;
+		private Throwable failure;
+
+		private CaptureScopes(DeterministicParticleAnimation.Scope particles, VibrisTime.Scope time) {
+			this.particles = particles;
+			this.time = time;
+		}
+
 		@Override
 		public void close() throws Exception {
-			Throwable failure = null;
-			try {
-				particles.close();
-			} catch (Throwable particleFailure) {
-				failure = particleFailure;
-			}
-			try {
-				time.close();
-			} catch (Throwable timeFailure) {
-				if (failure == null) failure = timeFailure;
-				else failure.addSuppressed(timeFailure);
+			if (!restored) {
+				restored = true;
+				try {
+					particles.close();
+				} catch (Throwable particleFailure) {
+					failure = particleFailure;
+				}
+				try {
+					time.close();
+				} catch (Throwable timeFailure) {
+					if (failure == null) failure = timeFailure;
+					else failure.addSuppressed(timeFailure);
+				}
 			}
 			if (failure instanceof Exception exception) throw exception;
 			if (failure instanceof Error error) throw error;
@@ -1121,6 +1137,16 @@ public final class MinecraftVibrisRuntimeHost implements VibrisRuntimeHost {
 		CaptureResult result = capture.capture(plan, sink, frameId, cancellation);
 		IrisVibrisAutomation.captureComplete(plan, result.frameId());
 		return result;
+	}
+
+	@Override
+	public CompletionStage<CaptureResult> captureAsync(
+		CapturePlan plan, ArtifactSink sink, long frameId, CancellationToken cancellation
+	) {
+		return capture.captureAsync(plan, sink, frameId, cancellation).thenApply(result -> {
+			IrisVibrisAutomation.captureComplete(plan, result.frameId());
+			return result;
+		});
 	}
 
 	@Override

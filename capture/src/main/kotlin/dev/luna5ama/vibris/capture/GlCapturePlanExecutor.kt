@@ -10,9 +10,97 @@ import java.io.IOException
 import java.io.OutputStream
 import java.io.UncheckedIOException
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CompletionStage
 import java.util.function.Function
 
 object GlCapturePlanExecutor {
+    @JvmStatic
+    fun captureAsync(
+        queue: GlReadbackQueue,
+        plan: CapturePlan,
+        sink: ArtifactSink,
+        frameId: Long,
+        cancellation: CancellationToken,
+        resolveResource: Function<CapturePlan.Target, Int?>,
+    ): CompletionStage<CaptureResult> {
+        val targets = plan.targets.map { target ->
+            ResolvedTarget(target, resolveResource.apply(target)
+                ?: throw CaptureResourceNotFoundException(target.resource.logicalName))
+        }
+        val abort = CancellationToken.source()
+        val token = CancellationToken { abort.token().isCancellationRequested() || cancellation.isCancellationRequested() }
+        val stages = ArrayList<CompletableFuture<CaptureResult.ArtifactGroup>>()
+        var submitFailure: Throwable? = null
+        try {
+            for ((target, glId) in targets) {
+                val selector = target.resource
+                val stage = when (selector.kind) {
+                    ResourceCatalog.ResourceKind.FINAL_FRAMEBUFFER,
+                    ResourceCatalog.ResourceKind.TEXTURE,
+                    -> GlArtifactCapture.readTextureAsync(queue, glId, selector.mipLevel, selector.region, token) { readback ->
+                        writeGroup(target, readback.metadata, sink, frameId, token) { spec, output ->
+                            when (spec.format) {
+                                CapturePlan.ArtifactFormat.BIN -> readback.writeBin(output)
+                                CapturePlan.ArtifactFormat.PNG -> readback.writePng(
+                                    spec.subresourceIndex ?: selector.layer, output)
+                                else -> throw IllegalArgumentException("Unsupported texture format: ${spec.format}")
+                            }
+                        }
+                    }
+                    ResourceCatalog.ResourceKind.BUFFER -> {
+                        require(target.outputs.count { it.role != CapturePlan.ArtifactRole.METADATA } == 1) {
+                            "Buffer capture must have exactly one payload"
+                        }
+                        GlArtifactCapture.readBufferAsync(queue, glId, token) { bytes ->
+                            val metadata = GlCaptureMetadata(0, 0, 0, "binary", 0,
+                                ResourceCatalog.ScalarType.UINT8, bytes.remaining().toLong())
+                            writeGroup(target, metadata, sink, frameId, token) { spec, output ->
+                                require(spec.format == CapturePlan.ArtifactFormat.BIN) { "Buffer captures require BIN output" }
+                                GlArtifactCapture.writeDirect(output, bytes)
+                            }
+                        }
+                    }
+                    ResourceCatalog.ResourceKind.PATCHED_SHADERS ->
+                        throw IllegalArgumentException("Patched shaders require directory artifact capture")
+                }
+                stages.add(stage.toCompletableFuture())
+            }
+        } catch (failure: Throwable) {
+            abort.cancel()
+            submitFailure = failure
+        }
+        return CompletableFuture.allOf(*stages.toTypedArray()).handle { _, failure ->
+            submitFailure?.let { throw it }
+            failure?.let { throw it }
+            CaptureResult(frameId, stages.map { it.join() })
+        }
+    }
+
+    private fun writeGroup(
+        target: CapturePlan.Target,
+        metadata: GlCaptureMetadata,
+        sink: ArtifactSink,
+        frameId: Long,
+        cancellation: CancellationToken,
+        payload: (CapturePlan.ArtifactOutputSpec, OutputStream) -> Unit,
+    ): CaptureResult.ArtifactGroup {
+        val outputs = ArrayList<CaptureResult.CapturedArtifact>()
+        val payloads = target.outputs.filter { it.role != CapturePlan.ArtifactRole.METADATA }
+        for (spec in payloads) {
+            cancellation.throwIfCancellationRequested()
+            write(sink, spec.fileName) { payload(spec, it) }
+            outputs.add(captured(spec))
+        }
+        val descriptor = descriptor(target, metadata, frameId)
+        target.outputs.firstOrNull { it.role == CapturePlan.ArtifactRole.METADATA }?.let { spec ->
+            cancellation.throwIfCancellationRequested()
+            writeMetadata(sink, spec.fileName, descriptor, payloads.any { it.format == CapturePlan.ArtifactFormat.PNG })
+            outputs.add(captured(spec))
+        }
+        return CaptureResult.ArtifactGroup(target.artifactName, descriptor, outputs)
+    }
+
     @JvmStatic
     fun capture(
         plan: CapturePlan,

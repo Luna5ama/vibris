@@ -4,6 +4,8 @@ import dev.vibris.api.*
 import kotlinx.serialization.json.*
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CompletionStage
 import kotlin.math.abs
 import kotlin.math.sqrt
 
@@ -20,6 +22,20 @@ object TextureAccumulationOutput {
     @JvmStatic fun snapshot(request: TextureAnalysisRequest, accumulator: GpuTextureAccumulator): Snapshot =
         Snapshot(accumulator, accumulator.readStates(false),
             if (requireNotNull(request.accumulation).lumaWeights.isEmpty()) null else accumulator.readStates(true))
+
+    @JvmStatic fun snapshotAsync(request: TextureAnalysisRequest, accumulator: GpuTextureAccumulator,
+        queue: GlReadbackQueue, cancellation: CancellationToken): CompletionStage<Snapshot> {
+        val normal = accumulator.readStatesAsync(false, queue, cancellation).toCompletableFuture()
+        val luma = try {
+            if (requireNotNull(request.accumulation).lumaWeights.isEmpty()) CompletableFuture.completedFuture(null)
+            else accumulator.readStatesAsync(true, queue, cancellation).toCompletableFuture()
+        } catch (failure: Throwable) {
+            CompletableFuture.failedFuture(failure)
+        }
+        return CompletableFuture.allOf(normal, luma, accumulator.screenSummaries()).thenApply {
+            Snapshot(accumulator, normal.join(), luma.join())
+        }
+    }
 
     @JvmStatic fun outputPlan(request: TextureAnalysisRequest): CapturePlan {
         return request.outputPlan()

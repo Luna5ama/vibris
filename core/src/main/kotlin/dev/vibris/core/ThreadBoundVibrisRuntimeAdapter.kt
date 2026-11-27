@@ -159,10 +159,9 @@ class ThreadBoundVibrisRuntimeAdapter @JvmOverloads constructor(
             return CompletableFuture.failedFuture(IllegalStateException("Vibris runtime is closed"))
         }
         return trackActivity {
-            frames.captureAtNextFrame(cancellation) { frameId ->
-                val result = host.capture(plan, sink, frameId, cancellation)
+            frames.captureAsyncAtNextFrame(cancellation) { frameId ->
                 catalog = host.resourceCatalog(frameId)
-                result
+                host.captureAsync(plan, sink, frameId, cancellation)
             }
         }
     }
@@ -357,6 +356,13 @@ class ThreadBoundVibrisRuntimeAdapter @JvmOverloads constructor(
                 capture: java.util.function.LongFunction<CaptureResult>,
             ): DeterministicTemporalCaptureScheduler.ScheduledCapture =
                 frames.scheduleDeterministicTemporalCapture(warmupFrames, cancellation, capture)
+
+            override fun scheduleAsync(
+                warmupFrames: Int,
+                cancellation: CancellationToken,
+                capture: java.util.function.LongFunction<CompletionStage<CaptureResult>>,
+            ): DeterministicTemporalCaptureScheduler.ScheduledCapture =
+                frames.scheduleDeterministicTemporalCaptureAsync(warmupFrames, cancellation, capture)
 
             override fun currentFrame(): Long = frames.currentFrame()
         }

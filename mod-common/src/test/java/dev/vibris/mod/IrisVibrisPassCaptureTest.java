@@ -157,15 +157,17 @@ class IrisVibrisPassCaptureTest {
 		}
 
 		@Override
-		public IrisVibrisPassCapture.OwnedSnapshot snapshot(
+		public <T> java.util.concurrent.CompletionStage<T> snapshot(
 			CapturePlan.ResourceSelector selector,
 			Set<Integer> mainFlips,
-			Set<Integer> shadowFlips
+			Set<Integer> shadowFlips,
+			CancellationToken cancellation,
+			java.util.function.Function<IrisVibrisPassCapture.OwnedSnapshot, T> consume
 		) {
 			snapshots.incrementAndGet();
 			String physical = IrisVibrisPassCapture.currentIsAlt(selector.logicalName(), mainFlips, shadowFlips)
 				? "colortex0.alt" : "colortex0.main";
-			return new IrisVibrisPassCapture.OwnedSnapshot() {
+			return java.util.concurrent.CompletableFuture.completedFuture(consume.apply(new IrisVibrisPassCapture.OwnedSnapshot() {
 				@Override
 				public String physicalName() {
 					return physical;
@@ -185,10 +187,7 @@ class IrisVibrisPassCaptureTest {
 						new CaptureResult.ArtifactGroup(target.artifactName(), texture(frameId), List.of(artifact))));
 				}
 
-				@Override
-				public void close() {
-				}
-			};
+			}));
 		}
 
 		@Override

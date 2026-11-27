@@ -11,6 +11,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** One client-thread sequence; every admitted frame has exactly one before/after pair. */
 final class CameraMotionController implements AutoCloseable {
@@ -19,7 +21,7 @@ final class CameraMotionController implements AutoCloseable {
         default void translate(double xDelta, double yDelta, double zDelta) {}
         CameraPose actualPose();
         float shaderTimeSeconds();
-        CaptureResult capture(int offset, long frameId) throws Exception;
+        CompletionStage<CaptureResult> capture(int offset, long frameId, CancellationToken cancellation) throws Exception;
         void restore() throws Exception;
     }
 
@@ -33,7 +35,9 @@ final class CameraMotionController implements AutoCloseable {
     private final long deadline;
     private final CompletableFuture<CameraMotionResult> result = new CompletableFuture<>();
     private final List<CameraMotionSample> samples = new ArrayList<>();
-    private final List<CaptureResult> captures = new ArrayList<>();
+    private final List<CompletableFuture<CaptureResult>> captures = new ArrayList<>();
+    private final CancellationToken.Source captureAbort = CancellationToken.source();
+    private final AtomicReference<Throwable> captureFailure = new AtomicReference<>();
     private long expectedFrame;
     private long pendingFrame = -1;
     private long startedNanos;
@@ -59,7 +63,9 @@ final class CameraMotionController implements AutoCloseable {
 
     void check(long now) {
         if (finished) return;
-        if (cancellation.isCancellationRequested()) {
+        if (captureFailure.get() != null) {
+            finish(captureFailure.get());
+        } else if (cancellation.isCancellationRequested()) {
             finish(new CancellationException("Camera motion was cancelled"));
         } else if (now - deadline >= 0) {
             finish(new IllegalStateException("Camera motion timed out"));
@@ -112,11 +118,23 @@ final class CameraMotionController implements AutoCloseable {
                     throw new IllegalStateException("Camera shader clock alignment was lost: actual=" + shaderTime +
                         ", expected=" + expectedTime + ", frame=" + frameId);
                 }
-                CaptureResult captured = driver.capture(offset, frameId);
-                if (captured.frameId() != frameId) throw new IllegalStateException("Camera capture frame mismatch");
+                var pending = driver.capture(offset, frameId,
+                    () -> cancellation.isCancellationRequested() || captureAbort.token().isCancellationRequested())
+                    .thenApply(captured -> {
+                        if (captured.frameId() != frameId) throw new IllegalStateException("Camera capture frame mismatch");
+                        return captured;
+                    });
+                pending.whenComplete((capture, error) -> {
+                    if (error != null) captureFailure.compareAndSet(null, error);
+                });
                 samples.add(new CameraMotionSample(offset, frameId, startedNanos, now,
                     shaderTime, rotation, actual, plannedPose));
-                captures.add(captured);
+                captures.add(pending.toCompletableFuture());
+                Throwable error = captureFailure.get();
+                if (error != null) {
+                    finish(error);
+                    return;
+                }
             }
             pendingFrame = -1;
             expectedFrame = Math.incrementExact(expectedFrame);
@@ -130,14 +148,21 @@ final class CameraMotionController implements AutoCloseable {
     private void finish(Throwable failure) {
         if (finished) return;
         finished = true;
+        if (failure != null) captureAbort.cancel();
         try {
             driver.restore();
         } catch (Throwable cleanup) {
             if (failure != null) cleanup.addSuppressed(failure);
             failure = cleanup;
         }
-        if (failure == null) result.complete(new CameraMotionResult(List.copyOf(samples), List.copyOf(captures)));
-        else result.completeExceptionally(failure);
+        Throwable terminalFailure = failure;
+        if (terminalFailure != null) captureAbort.cancel();
+        CompletableFuture.allOf(captures.toArray(CompletableFuture[]::new)).whenComplete((ignored, readFailure) -> {
+            Throwable error = terminalFailure == null ? readFailure : terminalFailure;
+            if (error != null) result.completeExceptionally(error);
+            else result.complete(new CameraMotionResult(List.copyOf(samples),
+                captures.stream().map(CompletableFuture::join).toList()));
+        });
     }
 
     @Override public void close() { finish(new CancellationException("Camera motion was closed")); }

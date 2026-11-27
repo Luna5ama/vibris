@@ -1,12 +1,15 @@
 package dev.luna5ama.vibris.capture
 
 import dev.vibris.api.CapturePlan
+import dev.vibris.api.CancellationToken
 import dev.vibris.api.TextureAccumulation
 import org.lwjgl.opengl.*
 import org.lwjgl.system.MemoryUtil
 import java.nio.Buffer
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CompletionStage
 
 /** Pipeline-owned compute state. Construct, sample, read and close only on the render thread. */
 class GpuTextureAccumulator(
@@ -42,6 +45,7 @@ class GpuTextureAccumulator(
     private val groupsX = (width + 15) / 16
     private val groupsY = (height + 7) / 8
     private val partialBytes = groupsX.toLong() * groupsY * 15 * 8
+    private val screenReadbacks = ArrayList<CompletableFuture<Unit>>()
 
     init {
         require(metadata.textureTarget == "texture_2d") { "GPU accumulation supports only single-layer 2D textures" }
@@ -98,7 +102,12 @@ class GpuTextureAccumulator(
     }
 
     /** Returns true once all requested frames have been sampled; duplicate boundaries are ignored. */
-    fun sample(texture: Int, frameId: Long): Boolean {
+    fun sample(texture: Int, frameId: Long): Boolean = sample(texture, frameId, null, CancellationToken.none())
+
+    fun sampleAsync(texture: Int, frameId: Long, queue: GlReadbackQueue, cancellation: CancellationToken): Boolean =
+        sample(texture, frameId, queue, cancellation)
+
+    private fun sample(texture: Int, frameId: Long, queue: GlReadbackQueue?, cancellation: CancellationToken): Boolean {
         if (sampled > 0 && frameId == endFrame) return false
         check(sampled < request.frames)
         val current = GlArtifactCapture.describeTexture(texture, mip)
@@ -142,7 +151,12 @@ class GpuTextureAccumulator(
             GL43C.glDispatchCompute(groupsX, groupsY, 1)
             GL42C.glMemoryBarrier(GL42C.GL_SHADER_IMAGE_ACCESS_BARRIER_BIT or GL43C.GL_SHADER_STORAGE_BARRIER_BIT or
                 GL42C.GL_BUFFER_UPDATE_BARRIER_BIT or GL42C.GL_TEXTURE_UPDATE_BARRIER_BIT)
-            if (batchEnd) readScreenPartials()
+            if (batchEnd) {
+                if (queue == null) readScreenPartials()
+                else screenReadbacks.add(GlArtifactCapture.readBufferAsync(queue, partials, cancellation) { bytes ->
+                    summarizeScreenPartials(bytes)
+                }.toCompletableFuture())
+            }
         } finally {
             images.forEachIndexed { unit, image -> GL42C.glBindImageTexture(unit, image[0], image[1], image[2] != 0,
                 image[3], image[4], image[5]) }
@@ -169,19 +183,37 @@ class GpuTextureAccumulator(
         val bytes = MemoryUtil.memAlloc(partialBytes.toInt()).order(ByteOrder.nativeOrder())
         try {
             GL45C.glGetNamedBufferSubData(partials, 0, bytes)
-            val sums = DoubleArray(15)
-            for (group in 0 until groupsX * groupsY) for (component in 0..14) {
-                sums[component] += bytes.getDouble((group * 15 + component) * 8)
-            }
-            screenBatchMeans.add((0 until channels).map { (sums[it] / sums[it + 4]).takeIf(Double::isFinite) })
-            screenBatchPixelCounts.add((0 until channels).map { sums[it + 4].toLong() })
-            screenBatchNonfiniteSamples.add((0 until channels).map { sums[it + 10].toLong() })
-            if (lumaState != 0) {
-                lumaScreenBatchMeans.add((sums[8] / sums[9]).takeIf(Double::isFinite))
-                lumaScreenBatchPixelCounts.add(sums[9].toLong())
-                lumaScreenBatchNonfiniteSamples.add(sums[14].toLong())
-            }
+            summarizeScreenPartials(bytes)
         } finally { MemoryUtil.memFree(bytes as Buffer) }
+    }
+
+    private fun summarizeScreenPartials(bytes: ByteBuffer) {
+        val sums = DoubleArray(15)
+        for (group in 0 until groupsX * groupsY) for (component in 0..14) {
+            sums[component] += bytes.getDouble((group * 15 + component) * 8)
+        }
+        screenBatchMeans.add((0 until channels).map { (sums[it] / sums[it + 4]).takeIf(Double::isFinite) })
+        screenBatchPixelCounts.add((0 until channels).map { sums[it + 4].toLong() })
+        screenBatchNonfiniteSamples.add((0 until channels).map { sums[it + 10].toLong() })
+        if (request.lumaWeights.isNotEmpty()) {
+            lumaScreenBatchMeans.add((sums[8] / sums[9]).takeIf(Double::isFinite))
+            lumaScreenBatchPixelCounts.add(sums[9].toLong())
+            lumaScreenBatchNonfiniteSamples.add(sums[14].toLong())
+        }
+    }
+
+    internal fun screenSummaries(): CompletableFuture<Void> =
+        CompletableFuture.allOf(*screenReadbacks.toTypedArray())
+
+    internal fun readStatesAsync(
+        luma: Boolean,
+        queue: GlReadbackQueue,
+        cancellation: CancellationToken,
+    ): CompletionStage<Array<FloatArray>> {
+        check(sampled == request.frames)
+        return GlArtifactCapture.readTextureAsync(queue, if (luma) lumaState else state, 0, null, cancellation) {
+            it.floatLayers()
+        }
     }
 
     fun readStates(luma: Boolean): Array<FloatArray> {

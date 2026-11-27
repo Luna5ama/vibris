@@ -87,6 +87,15 @@ interface VibrisRuntimeHost : AutoCloseable {
         cancellation: CancellationToken,
     ): CaptureResult
 
+    fun captureAsync(
+        plan: CapturePlan,
+        sink: ArtifactSink,
+        frameId: Long,
+        cancellation: CancellationToken,
+    ): CompletionStage<CaptureResult> = java.util.concurrent.CompletableFuture.completedFuture(
+        capture(plan, sink, frameId, cancellation),
+    )
+
     fun captureAfterPass(
         request: CapturePlan.AfterPassRequest,
         sink: ArtifactSink,

@@ -11,11 +11,8 @@ import dev.vibris.api.CapturePlan;
 import dev.vibris.api.CaptureResult;
 import dev.vibris.api.ResourceCatalog;
 import dev.vibris.mod.IrisShaderDebugHost;
-import org.lwjgl.opengl.GL15C;
 import org.lwjgl.opengl.GL42C;
 import org.lwjgl.opengl.GL43C;
-import org.lwjgl.opengl.GL45C;
-import org.lwjgl.system.MemoryUtil;
 import net.irisshaders.iris.mixinterface.GpuTextureInterface;
 
 import java.io.IOException;
@@ -36,6 +33,7 @@ import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.function.Function;
 
 /** Pipeline-owned registry and one-shot executor for exact named render-pass captures. */
 public final class IrisVibrisPassCapture implements AutoCloseable {
@@ -43,7 +41,6 @@ public final class IrisVibrisPassCapture implements AutoCloseable {
 		GL42C.GL_BUFFER_UPDATE_BARRIER_BIT | GL42C.GL_SHADER_IMAGE_ACCESS_BARRIER_BIT |
 		GL42C.GL_TEXTURE_FETCH_BARRIER_BIT | GL43C.GL_SHADER_STORAGE_BARRIER_BIT |
 		GL42C.GL_FRAMEBUFFER_BARRIER_BIT;
-	private static final long MAX_CAPTURE_BYTES = Integer.MAX_VALUE;
 
 	private final Backend backend;
 	private final TextureAnalysisJobs analyses = new TextureAnalysisJobs();
@@ -52,7 +49,7 @@ public final class IrisVibrisPassCapture implements AutoCloseable {
 	private final Map<String, Integer> occurrences = new HashMap<>();
 	private ImmutableSet<Integer> latestMainFlips = ImmutableSet.of();
 	private ImmutableSet<Integer> latestShadowFlips = ImmutableSet.of();
-	private boolean closed;
+	private volatile boolean closed;
 
 	public IrisVibrisPassCapture() {
 		this(new GlBackend());
@@ -170,21 +167,23 @@ public final class IrisVibrisPassCapture implements AutoCloseable {
 		}
 		if (active.isEmpty()) return;
 
-		backend.prepareBoundary();
+		try {
+			backend.prepareBoundary();
+		} catch (Throwable failure) {
+			active.forEach(pending -> pending.future.completeExceptionally(failure));
+			return;
+		}
 		long frameId = IrisVibrisLifecycle.currentFrame() + 1;
 		for (PendingCapture pending : active) {
 			try {
-				OwnedSnapshot snapshot = backend.snapshot(
-					pending.request.target().resource(), latestMainFlips, latestShadowFlips);
-				CompletableFuture.supplyAsync(() -> {
-					try (snapshot) {
-						pending.cancellation.throwIfCancellationRequested();
-						CaptureResult result = snapshot.write(
-							pending.request.target(), pending.sink, frameId, pending.cancellation);
+				CancellationToken cancellation = () -> closed || pending.future.isDone() ||
+					pending.cancellation.isCancellationRequested();
+				backend.snapshot(pending.request.target().resource(), latestMainFlips, latestShadowFlips,
+					cancellation, snapshot -> {
+						CaptureResult result = snapshot.write(pending.request.target(), pending.sink, frameId, cancellation);
 						return new CapturePlan.AfterPassReceipt(
 							pending.request, occurrence, snapshot.physicalName(), result);
-					}
-				}).whenComplete((receipt, failure) -> {
+					}).whenComplete((receipt, failure) -> {
 					if (failure == null) pending.future.complete(receipt);
 					else pending.future.completeExceptionally(unwrap(failure));
 				});
@@ -315,10 +314,12 @@ public final class IrisVibrisPassCapture implements AutoCloseable {
 
 		List<ResourceCatalog.ResourceDescriptor> resources(long frameId);
 
-		OwnedSnapshot snapshot(
+		<T> CompletionStage<T> snapshot(
 			CapturePlan.ResourceSelector selector,
 			Set<Integer> mainFlips,
-			Set<Integer> shadowFlips
+			Set<Integer> shadowFlips,
+			CancellationToken cancellation,
+			Function<OwnedSnapshot, T> consume
 		);
 
 		ResolvedResource resolve(
@@ -328,7 +329,7 @@ public final class IrisVibrisPassCapture implements AutoCloseable {
 		);
 	}
 
-	interface OwnedSnapshot extends AutoCloseable {
+	interface OwnedSnapshot {
 		String physicalName();
 
 		CaptureResult write(
@@ -338,8 +339,6 @@ public final class IrisVibrisPassCapture implements AutoCloseable {
 			CancellationToken cancellation
 		);
 
-		@Override
-		void close();
 	}
 
 	record ResolvedResource(String physicalName, int glId) {
@@ -422,31 +421,22 @@ public final class IrisVibrisPassCapture implements AutoCloseable {
 		}
 
 		@Override
-		public OwnedSnapshot snapshot(
+		public <T> CompletionStage<T> snapshot(
 			CapturePlan.ResourceSelector selector,
 			Set<Integer> mainFlips,
-			Set<Integer> shadowFlips
+			Set<Integer> shadowFlips,
+			CancellationToken cancellation,
+			Function<OwnedSnapshot, T> consume
 		) {
 			ResolvedResource resource = resolve(selector, mainFlips, shadowFlips);
 			if (selector.kind() == ResourceCatalog.ResourceKind.TEXTURE) {
-				return new TextureSnapshot(resource.physicalName(),
-					GlArtifactCapture.readTexture(resource.glId(), selector.mipLevel(), selector.region()));
+				return GlArtifactCapture.readTextureAsync(IrisVibrisLifecycle.READBACKS, resource.glId(),
+					selector.mipLevel(), selector.region(), cancellation,
+					bytes -> consume.apply(new TextureSnapshot(resource.physicalName(), bytes)));
 			}
 			if (selector.kind() == ResourceCatalog.ResourceKind.BUFFER) {
-				GL42C.glMemoryBarrier(GL42C.GL_BUFFER_UPDATE_BARRIER_BIT | GL43C.GL_SHADER_STORAGE_BARRIER_BIT);
-				long size = GL45C.glGetNamedBufferParameteri64(resource.glId(), GL15C.GL_BUFFER_SIZE);
-				if (size < 0 || size > MAX_CAPTURE_BYTES) {
-					throw new IllegalArgumentException("Buffer capture is too large: " + size + " bytes");
-				}
-				ByteBuffer direct = MemoryUtil.memAlloc((int) size);
-				try {
-					GL45C.glGetNamedBufferSubData(resource.glId(), 0, direct);
-					byte[] bytes = new byte[(int) size];
-					direct.get(bytes);
-					return new BufferSnapshot(resource.physicalName(), bytes);
-				} finally {
-					MemoryUtil.memFree(direct);
-				}
+				return GlArtifactCapture.readBufferAsync(IrisVibrisLifecycle.READBACKS, resource.glId(), cancellation,
+					bytes -> consume.apply(new BufferSnapshot(resource.physicalName(), bytes)));
 			}
 			throw new IllegalArgumentException("After-pass capture supports only textures and buffers");
 		}
@@ -606,21 +596,17 @@ public final class IrisVibrisPassCapture implements AutoCloseable {
 			}
 		}
 
-		@Override
-		public void close() {
-			readback.close();
-		}
 	}
 
 	private static final class BufferSnapshot extends AbstractSnapshot {
-		private final byte[] bytes;
+		private final ByteBuffer bytes;
 		private final GlCaptureMetadata metadata;
 
-		private BufferSnapshot(String physicalName, byte[] bytes) {
+		private BufferSnapshot(String physicalName, ByteBuffer bytes) {
 			super(physicalName);
 			this.bytes = bytes;
 			this.metadata = new GlCaptureMetadata(
-				0, 0, 0, "binary", 0, ResourceCatalog.ScalarType.UINT8, bytes.length,
+				0, 0, 0, "binary", 0, ResourceCatalog.ScalarType.UINT8, bytes.remaining(),
 				"", "", "", 0, "", "", 0);
 		}
 
@@ -635,11 +621,7 @@ public final class IrisVibrisPassCapture implements AutoCloseable {
 			if (output.format() != CapturePlan.ArtifactFormat.BIN) {
 				throw new IllegalArgumentException("Buffer captures require BIN output");
 			}
-			stream.write(bytes);
-		}
-
-		@Override
-		public void close() {
+			GlArtifactCapture.writeDirect(stream, bytes);
 		}
 	}
 

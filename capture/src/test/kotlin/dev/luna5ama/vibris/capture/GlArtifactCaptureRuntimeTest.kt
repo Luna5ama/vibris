@@ -25,6 +25,7 @@ import org.lwjgl.opengl.GL11C.GL_PACK_SKIP_ROWS
 import org.lwjgl.opengl.GL11C.GL_PACK_SWAP_BYTES
 import org.lwjgl.opengl.GL11C.GL_COLOR_BUFFER_BIT
 import org.lwjgl.opengl.GL11C.GL_RGBA8
+import org.lwjgl.opengl.GL11C.GL_RGBA
 import org.lwjgl.opengl.GL11C.GL_SCISSOR_TEST
 import org.lwjgl.opengl.GL11C.GL_TEXTURE_2D
 import org.lwjgl.opengl.GL11C.glClear
@@ -85,9 +86,206 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
 
 class GlArtifactCaptureRuntimeTest {
+    @Test
+    fun asyncAccumulationMatchesSynchronousStatisticsAndFiles() {
+        if (!System.getProperty("vibris.runtimeTest").toBoolean()) return
+        withGlContext {
+            val texture = glCreateTextures(GL_TEXTURE_2D)
+            try {
+                glTextureStorage2D(texture, 1, org.lwjgl.opengl.GL30C.GL_RGBA32F, 17, 9)
+                val options = dev.vibris.api.TextureAccumulation(15, 4, listOf(.25, .5, .25),
+                    listOf("mean", "variance", "stderr", "flicker"), "parity")
+                val request = dev.vibris.api.TextureAnalysisRequest(CapturePlan.ResourceSelector(
+                    ResourceCatalog.ResourceKind.TEXTURE, "fixture", ResourceCatalog.TextureView.CURRENT, 0, 0), null, options)
+                val token = dev.vibris.api.CancellationToken.none()
+                val color = BufferUtils.createFloatBuffer(4)
+                fun sample(accumulator: GpuTextureAccumulator, queue: GlReadbackQueue?) {
+                    for (frame in 1..15) {
+                        color.clear()
+                        color.put(frame.toFloat()).put((-frame).toFloat()).put(if (frame == 4) Float.NaN else .5f).put(1f)
+                        color.flip()
+                        org.lwjgl.opengl.GL44C.glClearTexImage(texture, 0, GL_RGBA,
+                            org.lwjgl.opengl.GL11C.GL_FLOAT, color)
+                        if (queue == null) accumulator.sample(texture, frame.toLong())
+                        else {
+                            accumulator.sampleAsync(texture, frame.toLong(), queue, token)
+                            queue.poll()
+                        }
+                    }
+                }
+                val expectedFiles = LinkedHashMap<String, ByteArrayOutputStream>()
+                fun sink(files: MutableMap<String, ByteArrayOutputStream>) = dev.vibris.api.ArtifactSink { name ->
+                    ByteArrayOutputStream().also { files[name] = it }
+                }
+                val expected = GpuTextureAccumulator(options, null, texture, 0).use { accumulator ->
+                    sample(accumulator, null)
+                    TextureAccumulationOutput.write(request, accumulator, sink(expectedFiles), token)
+                }
+                GlReadbackQueue(4L * 1024 * 1024, 8).use { queue ->
+                    val outputFiles = LinkedHashMap<String, ByteArrayOutputStream>()
+                    val actual = GpuTextureAccumulator(options, null, texture, 0).use { accumulator ->
+                        sample(accumulator, queue)
+                        TextureAccumulationOutput.snapshotAsync(request, accumulator, queue, token)
+                            .thenApply { TextureAccumulationOutput.write(request, it, sink(outputFiles), token) }
+                            .toCompletableFuture()
+                    }
+                    val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10)
+                    while (!actual.isDone) {
+                        queue.poll()
+                        check(System.nanoTime() < deadline)
+                        Thread.sleep(1)
+                    }
+                    assertEquals(expected.frameId, actual.join().frameId)
+                    assertEquals(expectedFiles.keys, outputFiles.keys)
+                    for ((name, file) in expectedFiles) {
+                        assertContentEquals(file.toByteArray(), outputFiles.getValue(name).toByteArray(), name)
+                    }
+                }
+            } finally {
+                glDeleteTextures(texture)
+            }
+        }
+    }
+
+    @Test
+    fun continuousAsyncTextureAndBufferMatchSynchronousBytes() {
+        if (!System.getProperty("vibris.runtimeTest").toBoolean()) return
+        withGlContext {
+            val texture = glCreateTextures(GL_TEXTURE_2D)
+            val buffer = glCreateBuffers()
+            val width = 1280
+            val height = 720
+            val bufferBytes = 1024 * 1024
+            val bytesPerFrame = width * height * 4 + bufferBytes
+            val frames = 32
+            val token = dev.vibris.api.CancellationToken.none()
+            val values = BufferUtils.createByteBuffer(4).order(ByteOrder.nativeOrder())
+            fun fill(frame: Int) {
+                values.putInt(0, frame or (frame shl 8) or (frame shl 16) or (frame shl 24))
+                org.lwjgl.opengl.GL44C.glClearTexImage(texture, 0, GL_RGBA, org.lwjgl.opengl.GL11C.GL_UNSIGNED_BYTE, values)
+                org.lwjgl.opengl.GL45C.glClearNamedBufferData(buffer, org.lwjgl.opengl.GL30C.GL_R32UI,
+                    org.lwjgl.opengl.GL30C.GL_RED_INTEGER, org.lwjgl.opengl.GL11C.GL_UNSIGNED_INT, values)
+            }
+            fun checkBytes(frame: Int, bytes: ByteArray) {
+                assertEquals(frame.toByte(), bytes.first())
+                assertTrue(bytes.all { it == frame.toByte() })
+            }
+            fun now() = System.nanoTime()
+            fun ms(nanos: Long) = nanos / 1_000_000.0
+            fun p95(samples: List<Long>) = samples.sorted()[kotlin.math.ceil(samples.size * .95).toInt() - 1]
+            try {
+                glTextureStorage2D(texture, 1, GL_RGBA8, width, height)
+                glNamedBufferData(buffer, bufferBytes.toLong(), GL_STATIC_DRAW)
+                val synchronous = ArrayList<Pair<ByteArray, ByteArray>>()
+                val syncCpu = ArrayList<Long>()
+                val syncFrame = ArrayList<Long>()
+                val syncRunStart = now()
+                for (frame in 1..frames) {
+                    val start = now()
+                    fill(frame)
+                    val capture = now()
+                    val tex = ByteArrayOutputStream(width * height * 4)
+                    GlArtifactCapture.readTexture(texture, 0).use { it.writeBin(tex) }
+                    val ssbo = ByteArrayOutputStream(bufferBytes)
+                    GlArtifactCapture.captureBuffer(buffer, ssbo)
+                    val end = now()
+                    syncCpu += end - capture
+                    syncFrame += end - start
+                    synchronous += tex.toByteArray() to ssbo.toByteArray()
+                }
+                val syncElapsed = now() - syncRunStart
+
+                GlReadbackQueue(8L * bytesPerFrame, 8).use { queue ->
+                    val pending = ArrayList<Pair<java.util.concurrent.CompletableFuture<ByteArray>, java.util.concurrent.CompletableFuture<ByteArray>>>()
+                    val asyncCpu = ArrayList<Long>()
+                    val asyncFrame = ArrayList<Long>()
+                    val asyncCadence = ArrayList<Long>()
+                    val consumerThread = Thread.currentThread()
+                    val startRun = now()
+                    fun drainUntil(done: () -> Boolean) {
+                        val deadline = now() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10)
+                        while (!done()) {
+                            queue.poll()
+                            check(now() < deadline) { "Async fixture did not drain" }
+                            if (!done()) Thread.sleep(1)
+                        }
+                    }
+                    for (frame in 1..frames) {
+                        val cadenceStart = now()
+                        // Four frames can be submitted before waiting for the oldest fixture result.
+                        if (frame > 4) drainUntil { pending[frame - 5].let { it.first.isDone && it.second.isDone } }
+                        val start = now()
+                        fill(frame)
+                        val capture = now()
+                        val tex = GlArtifactCapture.readTextureAsync(queue, texture, 0, null, token) { readback ->
+                            check(Thread.currentThread() !== consumerThread)
+                            ByteArrayOutputStream(width * height * 4).also { readback.writeBin(it) }.toByteArray()
+                        }
+                        val ssbo = GlArtifactCapture.readBufferAsync(queue, buffer, token) { bytes ->
+                            ByteArray(bytes.remaining()).also { bytes.get(it) }
+                        }
+                        pending += tex.toCompletableFuture() to ssbo.toCompletableFuture()
+                        queue.poll()
+                        val end = now()
+                        asyncCpu += end - capture
+                        asyncFrame += end - start
+                        asyncCadence += end - cadenceStart
+                    }
+                    drainUntil { pending.all { it.first.isDone && it.second.isDone } }
+                    val elapsed = now() - startRun
+                    for ((index, pair) in pending.withIndex()) {
+                        val tex = pair.first.join()
+                        val ssbo = pair.second.join()
+                        checkBytes(index + 1, tex)
+                        checkBytes(index + 1, ssbo)
+                        assertContentEquals(synchronous[index].first, tex)
+                        assertContentEquals(synchronous[index].second, ssbo)
+                    }
+                    println("GL readback ${width}x$height, $frames frames: sync capture CPU p95/max " +
+                        "${ms(p95(syncCpu))}/${ms(syncCpu.max())} ms, async capture CPU including poll p95/max " +
+                        "${ms(p95(asyncCpu))}/${ms(asyncCpu.max())} ms, sync/async frame loop p95/max " +
+                        "${ms(p95(syncFrame))}/${ms(syncFrame.max())}, ${ms(p95(asyncFrame))}/${ms(asyncFrame.max())} ms, " +
+                        "async cadence including fixture pacing p95/max ${ms(p95(asyncCadence))}/${ms(asyncCadence.max())} ms, " +
+                        "sync/async throughput ${frames.toLong() * bytesPerFrame * 1000.0 / ms(syncElapsed) / (1024 * 1024)}/" +
+                        "${frames.toLong() * bytesPerFrame * 1000.0 / ms(elapsed) / (1024 * 1024)} MiB/s, " +
+                        "peak staging bytes ${queue.peakInFlightBytes}")
+                }
+                GlReadbackQueue(bytesPerFrame.toLong(), 1).use { queue ->
+                    val cancelled = dev.vibris.api.CancellationToken.source()
+                    val rejected = GlArtifactCapture.readBufferAsync(queue, buffer, cancelled.token()) {
+                        error("Cancelled readback reached the consumer")
+                    }.toCompletableFuture()
+                    assertFailsWith<IllegalStateException> {
+                        GlArtifactCapture.readBufferAsync(queue, buffer, token) { it.remaining() }
+                    }
+                    cancelled.cancel()
+                    val deadline = now() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10)
+                    while (!rejected.isDone) {
+                        queue.poll()
+                        check(now() < deadline)
+                        Thread.sleep(1)
+                    }
+                    assertTrue(rejected.isCompletedExceptionally)
+                    val single = GlArtifactCapture.readBufferAsync(queue, buffer, token) { it.remaining() }.toCompletableFuture()
+                    while (!single.isDone) {
+                        queue.poll()
+                        check(now() < deadline)
+                        Thread.sleep(1)
+                    }
+                    assertEquals(bufferBytes, single.join())
+                }
+            } finally {
+                glDeleteBuffers(buffer)
+                glDeleteTextures(texture)
+            }
+        }
+    }
+
     @Test
     fun recordsInvalidSamplesAndIncompleteBatches() {
         if (!System.getProperty("vibris.runtimeTest").toBoolean()) return

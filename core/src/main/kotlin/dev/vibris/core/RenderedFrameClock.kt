@@ -46,6 +46,13 @@ class RenderedFrameClock : AutoCloseable {
     fun <T> captureAtNextFrame(
         cancellation: CancellationToken,
         action: LongFunction<T>,
+    ): CompletionStage<T> = captureAsyncAtNextFrame(cancellation) { frame ->
+        CompletableFuture.completedFuture(action.apply(frame))
+    }
+
+    fun <T> captureAsyncAtNextFrame(
+        cancellation: CancellationToken,
+        action: LongFunction<CompletionStage<T>>,
     ): CompletionStage<T> = registerCapture(null, null, cancellation, action)
 
     fun <T> captureAtFrame(
@@ -53,12 +60,23 @@ class RenderedFrameClock : AutoCloseable {
         targetFrame: Long,
         cancellation: CancellationToken,
         action: LongFunction<T>,
-    ): CompletionStage<T> = registerCapture(expectedAnchor, targetFrame, cancellation, action)
+    ): CompletionStage<T> = registerCapture(expectedAnchor, targetFrame, cancellation) { frame ->
+        CompletableFuture.completedFuture(action.apply(frame))
+    }
 
     fun scheduleDeterministicTemporalCapture(
         warmupFrames: Int,
         cancellation: CancellationToken,
         action: LongFunction<CaptureResult>,
+    ): DeterministicTemporalCaptureScheduler.ScheduledCapture =
+        scheduleDeterministicTemporalCaptureAsync(warmupFrames, cancellation) { frame ->
+            CompletableFuture.completedFuture(action.apply(frame))
+        }
+
+    fun scheduleDeterministicTemporalCaptureAsync(
+        warmupFrames: Int,
+        cancellation: CancellationToken,
+        action: LongFunction<CompletionStage<CaptureResult>>,
     ): DeterministicTemporalCaptureScheduler.ScheduledCapture {
         require(warmupFrames >= 0) { "Warmup frame count must not be negative" }
         val result = CompletableFuture<CaptureResult>()
@@ -243,7 +261,7 @@ class RenderedFrameClock : AutoCloseable {
         expectedAnchor: Long?,
         requestedTarget: Long?,
         cancellation: CancellationToken,
-        action: LongFunction<T>,
+        action: LongFunction<CompletionStage<T>>,
     ): CompletionStage<T> {
         val result = CompletableFuture<T>()
         var capture: CaptureTask<T>? = null
@@ -370,12 +388,17 @@ class RenderedFrameClock : AutoCloseable {
             return finishCapture(capture, null, beforeFailure)
         }
 
-        val outcome = try {
-            CaptureOutcome.Success(capture.action.apply(frameId))
+        val stage = try {
+            capture.action.apply(frameId)
         } catch (failure: Throwable) {
-            CaptureOutcome.Failure(failure)
+            return finishCapture(capture, CaptureOutcome.Failure(failure), null)
         }
-        return finishCapture(capture, outcome, null)
+        return Runnable {
+            stage.whenComplete { value, failure ->
+                val outcome = if (failure == null) CaptureOutcome.Success(value) else CaptureOutcome.Failure(failure)
+                finishCapture(capture, outcome, null).run()
+            }
+        }
     }
 
     private fun <T> finishCapture(
@@ -450,7 +473,7 @@ class RenderedFrameClock : AutoCloseable {
         val expectedAnchor: Long,
         val targetFrame: Long,
         val cancellation: CancellationToken,
-        val action: LongFunction<T>,
+        val action: LongFunction<CompletionStage<T>>,
         val result: CompletableFuture<T>,
         val terminalFrame: CompletableFuture<Long>?,
         var state: CaptureState = CaptureState.PENDING,

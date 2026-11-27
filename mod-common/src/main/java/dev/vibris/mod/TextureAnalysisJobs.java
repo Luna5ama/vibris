@@ -19,7 +19,7 @@ import java.util.function.IntSupplier;
 /** All sampling and GPU resource lifetime operations run on the pipeline's render thread. */
 final class TextureAnalysisJobs implements AutoCloseable {
 	private final List<Pending> pending = new ArrayList<>();
-	private boolean closed;
+	private volatile boolean closed;
 
 	synchronized CompletionStage<TextureAnalysisResult> schedule(TextureAnalysisRequest request,
 		ArtifactSink sink, CancellationToken cancellation, IntSupplier texture) {
@@ -46,22 +46,30 @@ final class TextureAnalysisJobs implements AutoCloseable {
 					if (work.samplingStarted == 0) work.samplingStarted = System.nanoTime();
 					if (work.accumulator == null) work.accumulator = new GpuTextureAccumulator(
 						work.request.accumulation(), selector.region(), work.texture.getAsInt(), selector.mipLevel());
-					if (!work.accumulator.sample(work.texture.getAsInt(), frameId)) continue;
+					CancellationToken token = () -> closed || work.result.isDone() || work.cancellation.isCancellationRequested();
+					var queue = IrisVibrisLifecycle.READBACKS;
+					if (!work.accumulator.sampleAsync(work.texture.getAsInt(), frameId, queue, token)) continue;
 					work.finishSampling();
-					var snapshot = measure(work, "texture.readback", () -> TextureAccumulationOutput.snapshot(work.request, work.accumulator));
+					long readStarted = System.nanoTime();
+					var snapshot = TextureAccumulationOutput.snapshotAsync(work.request, work.accumulator, queue, token);
 					work.accumulator.close();
 					work.accumulator = null;
-					completeOffThread(work, () -> measure(work, "texture.statistics_and_artifact_write", () ->
-						TextureAccumulationOutput.write(work.request, snapshot, Objects.requireNonNull(work.sink), work.cancellation)));
+					finish(work, snapshot.thenApply(values -> {
+						work.request.recordTiming("texture.readback", readStarted);
+						return measure(work, "texture.statistics_and_artifact_write", () ->
+							TextureAccumulationOutput.write(work.request, values, Objects.requireNonNull(work.sink), token));
+					}));
 				} else {
 					long readStarted = System.nanoTime();
-					try (var readback = GlArtifactCapture.readTexture(work.texture.getAsInt(), selector.mipLevel(), selector.region())) {
-						int channels = readback.getMetadata().getChannelCount();
-						var values = readback.values(selector.layer());
-						work.request.recordTiming("texture.readback", readStarted);
-						completeOffThread(work, () -> measure(work, "texture.statistics", () -> new TextureAnalysisResult(frameId,
-							TextureStatistics.compute(channels, values), "{}", null)));
-					}
+					finish(work, GlArtifactCapture.readTextureAsync(IrisVibrisLifecycle.READBACKS, work.texture.getAsInt(),
+						selector.mipLevel(), selector.region(),
+						() -> closed || work.result.isDone() || work.cancellation.isCancellationRequested(),
+						readback -> {
+							work.request.recordTiming("texture.readback", readStarted);
+							return measure(work, "texture.statistics", () -> new TextureAnalysisResult(frameId,
+								TextureStatistics.compute(readback.getMetadata().getChannelCount(),
+									readback.values(selector.layer())), "{}", null));
+						}));
 				}
 			} catch (Throwable failure) {
 				work.finishSampling();
@@ -78,19 +86,11 @@ final class TextureAnalysisJobs implements AutoCloseable {
 		finally { work.request.recordTiming(operation, start); }
 	}
 
-	private static void completeOffThread(Pending work, java.util.function.Supplier<TextureAnalysisResult> operation) {
-		Thread thread = new Thread(() -> {
-			try {
-				work.cancellation.throwIfCancellationRequested();
-				work.result.complete(operation.get());
-			} catch (Throwable failure) {
-				work.finishSampling();
-				work.result.completeExceptionally(failure);
-			}
-		}, "vibris-texture-analysis-output");
-		thread.setDaemon(true);
-		thread.setPriority(Thread.MIN_PRIORITY);
-		thread.start();
+	private static void finish(Pending work, CompletionStage<TextureAnalysisResult> pending) {
+		pending.whenComplete((result, failure) -> {
+			if (failure == null) work.result.complete(result);
+			else work.result.completeExceptionally(failure);
+		});
 	}
 
 	@Override public synchronized void close() {

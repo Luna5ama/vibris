@@ -30,6 +30,27 @@ class CameraMotionControllerTest {
         frame(c,101,0);frame(c,102,10);
         assertThrows(CompletionException.class,()->c.result().join());assertEquals(1,d.captures);restored(d);
     }
+    @Test void drainsTailAndKeepsOriginalOrderWhenReadbacksCompleteOutOfOrder() {
+        var replies = new java.util.ArrayList<java.util.concurrent.CompletableFuture<CaptureResult>>();
+        Driver driver = new Driver() {
+            @Override public java.util.concurrent.CompletionStage<CaptureResult> capture(
+                int offset, long frame, dev.vibris.api.CancellationToken cancellation) {
+                var reply = new java.util.concurrent.CompletableFuture<CaptureResult>();
+                replies.add(reply);
+                return reply;
+            }
+        };
+        var motion = controller(driver, new AtomicBoolean(), 0);
+        for (int index = 0; index < 3; index++) frame(motion, 101 + index, 10 * index);
+        restored(driver);
+        assertEquals(3, replies.size());
+        replies.get(2).complete(new CaptureResult(103, List.of()));
+        replies.get(0).complete(new CaptureResult(101, List.of()));
+        assertFalse(motion.result().isDone());
+        replies.get(1).complete(new CaptureResult(102, List.of()));
+        assertEquals(List.of(101L, 102L, 103L),
+            motion.result().join().captures().stream().map(CaptureResult::frameId).toList());
+    }
     @Test void movedPositionRestoresAfterCancellationTimeoutAndReadbackError() {
         for(int reason=0;reason<3;reason++){
             Driver d=new Driver();var cancelled=new AtomicBoolean();var c=translating(d,cancelled);
@@ -51,10 +72,12 @@ class CameraMotionControllerTest {
         public void rotate(double y, double p) { yaw = y; pitch = p; rotations++; }
         public float shaderTimeSeconds() { return wrongClock ? Float.NaN : rotations * (1.0F / 60.0F); }
         public CameraPose actualPose() { return new CameraPose(x, y, z, yaw + (wrongPose ? 1 : 0), pitch); }
-        public CaptureResult capture(int offset, long frame) {
+        public java.util.concurrent.CompletionStage<CaptureResult> capture(int offset, long frame,
+            dev.vibris.api.CancellationToken cancellation) {
             captures++;
             if (captureFailure) throw new IllegalStateException("readback failed");
-            return new CaptureResult(frame + (wrongFrame ? 1 : 0), List.of());
+            return java.util.concurrent.CompletableFuture.completedFuture(
+                new CaptureResult(frame + (wrongFrame ? 1 : 0), List.of()));
         }
         public void restore() {
             restores++; yaw = 179.0; pitch = -14.0; x=1;y=2;z=3;

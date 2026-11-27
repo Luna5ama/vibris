@@ -516,7 +516,14 @@ There must be 2-16 keyframes with strictly increasing frame offsets, starting at
 deltas. The final offset is at most 239; yaw deltas are finite and bounded to +/-720 degrees, pitch deltas to +/-180.
 `warmup_frames` defaults to 128 in the MCP client and is bounded to 0-256. `artifact_prefix` is a safe flat name of at
 most 48 characters. The trajectory uses piecewise linear interpolation and one fixed 1/60-second shader-time step per
-rendered frame. Wall-clock capture cadence is measured separately and may be slower because each frame is read back.
+rendered frame. Wall-clock capture cadence is measured separately.
+
+On the Minecraft host, frame-end and after-pass artifacts, per-frame camera PNGs, and texture analysis use the
+same bounded OpenGL readback queue. The renderer issues the copy at the requested boundary and checks fences
+with a zero timeout. A worker reads completed staging data, encodes artifacts and writes files. The queue holds
+at most 24 staging stores and 1 GiB of mapped staging memory, including buffers retained for reuse. A request
+that exceeds that capacity fails explicitly. A trajectory completes only after every requested capture has
+finished and its receipts can be returned in frame order.
 
 Example action after `load_shader`:
 

@@ -12,6 +12,12 @@ interface DeterministicTemporalCaptureScheduler {
         capture: LongFunction<CaptureResult>,
     ): ScheduledCapture
 
+    fun scheduleAsync(
+        warmupFrames: Int,
+        cancellation: CancellationToken,
+        capture: LongFunction<CompletionStage<CaptureResult>>,
+    ): ScheduledCapture
+
     fun currentFrame(): Long
 
     @JvmRecord

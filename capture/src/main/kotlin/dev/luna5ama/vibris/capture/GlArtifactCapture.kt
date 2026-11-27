@@ -1,5 +1,7 @@
 package dev.luna5ama.vibris.capture
 
+import dev.vibris.api.CancellationToken
+import dev.vibris.api.CapturePlan
 import dev.vibris.api.ResourceCatalog
 import org.lwjgl.opengl.GL11C
 import org.lwjgl.opengl.GL12C
@@ -25,6 +27,8 @@ import java.nio.Buffer
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.channels.Channels
+import java.util.concurrent.CompletionStage
+import java.util.function.Function
 import javax.imageio.ImageIO
 import kotlin.math.roundToInt
 
@@ -67,13 +71,7 @@ object GlArtifactCapture {
     @JvmStatic
     @JvmOverloads
     fun readTexture(textureId: Int, mipLevel: Int, region: dev.vibris.api.CapturePlan.TextureRegion? = null): TextureReadback = withPackState {
-        val source = textureLayout(textureId, mipLevel)
-        region?.validate(source.metadata.width, source.metadata.height)
-        val layout = if (region == null) source else source.copy(metadata = source.metadata.copy(
-            width = region.width, height = region.height, region = region,
-            byteSize = Math.multiplyExact(Math.multiplyExact(region.width.toLong(), region.height.toLong()),
-                source.metadata.depth.toLong() * source.pixelBytes),
-        ))
+        val layout = regionLayout(textureId, mipLevel, region)
         requireAllocation(layout.metadata.byteSize, "texture")
         val data = MemoryUtil.memAlloc(layout.metadata.byteSize.toInt()).order(ByteOrder.nativeOrder())
         try {
@@ -85,6 +83,54 @@ object GlArtifactCapture {
             MemoryUtil.memFree(data as Buffer)
             throw exception
         }
+    }
+
+    private fun regionLayout(textureId: Int, mipLevel: Int, region: CapturePlan.TextureRegion?): TextureLayout {
+        val source = textureLayout(textureId, mipLevel)
+        if (region == null) return source
+        region.validate(source.metadata.width, source.metadata.height)
+        return source.copy(metadata = source.metadata.copy(
+            width = region.width, height = region.height, region = region,
+            byteSize = Math.multiplyExact(Math.multiplyExact(region.width.toLong(), region.height.toLong()),
+                source.metadata.depth.toLong() * source.pixelBytes),
+        ))
+    }
+
+    @JvmStatic
+    fun <T> readTextureAsync(
+        queue: GlReadbackQueue,
+        textureId: Int,
+        mipLevel: Int,
+        region: CapturePlan.TextureRegion?,
+        cancellation: CancellationToken,
+        consume: Function<TextureReadback, T>,
+    ): CompletionStage<T> {
+        val layout = regionLayout(textureId, mipLevel, region)
+        val metadata = layout.metadata
+        requireAllocation(metadata.byteSize, "texture")
+        return queue.submit(metadata.byteSize.toInt(), cancellation, { pbo ->
+            GL42C.glMemoryBarrier(TEXTURE_READBACK_BARRIER_BITS)
+            withPackState(pbo) {
+                GL45C.glGetTextureSubImage(textureId, mipLevel, region?.x ?: 0, region?.y ?: 0, 0,
+                    metadata.width, metadata.height, metadata.depth, layout.pixelFormat, layout.pixelType,
+                    metadata.byteSize.toInt(), 0L)
+            }
+        }, { bytes -> consume.apply(TextureReadback(layout, bytes, false)) })
+    }
+
+    @JvmStatic
+    fun <T> readBufferAsync(
+        queue: GlReadbackQueue,
+        bufferId: Int,
+        cancellation: CancellationToken,
+        consume: Function<ByteBuffer, T>,
+    ): CompletionStage<T> {
+        val size = GL45C.glGetNamedBufferParameteri64(bufferId, GL15C.GL_BUFFER_SIZE)
+        requireAllocation(size, "buffer")
+        return queue.submit(size.toInt(), cancellation, { staging ->
+            GL42C.glMemoryBarrier(GL42C.GL_BUFFER_UPDATE_BARRIER_BIT or GL43C.GL_SHADER_STORAGE_BARRIER_BIT)
+            GL45C.glCopyNamedBufferSubData(bufferId, staging, 0, 0, size)
+        }, consume)
     }
 
     @JvmStatic
@@ -116,10 +162,18 @@ object GlArtifactCapture {
     class TextureReadback internal constructor(
         private val layout: TextureLayout,
         private val data: ByteBuffer,
+        private val ownsData: Boolean = true,
     ) : AutoCloseable {
         val metadata: GlCaptureMetadata get() = layout.metadata
 
         fun writeBin(output: OutputStream) = writeDirect(output, data)
+
+        internal fun floatLayers(): Array<FloatArray> {
+            require(layout.numericClass == NumericClass.FLOAT && layout.componentBytes == 4)
+            val values = data.asFloatBuffer()
+            val count = values.remaining() / metadata.depth
+            return Array(metadata.depth) { FloatArray(count).also { values.get(it) } }
+        }
 
         fun values(layer: Int): DoubleArray {
             require(layer in 0 until metadata.depth)
@@ -236,7 +290,7 @@ object GlArtifactCapture {
         }
 
         override fun close() {
-            MemoryUtil.memFree(data as Buffer)
+            if (ownsData) MemoryUtil.memFree(data as Buffer)
         }
     }
 
@@ -472,7 +526,8 @@ object GlArtifactCapture {
         return Float.fromBits(floatBits)
     }
 
-    private fun writeDirect(output: OutputStream, data: ByteBuffer) {
+    @JvmStatic
+    fun writeDirect(output: OutputStream, data: ByteBuffer) {
         val channel = Channels.newChannel(output)
         val bytes = data.duplicate().clear()
         while (bytes.hasRemaining()) channel.write(bytes)
@@ -482,7 +537,7 @@ object GlArtifactCapture {
         require(bytes in 0..MAX_CAPTURE_BYTES) { "$resource capture is too large: $bytes bytes" }
     }
 
-    internal fun <T> withPackState(action: () -> T): T {
+    internal fun <T> withPackState(packBuffer: Int = 0, action: () -> T): T {
         val buffer = GL11C.glGetInteger(GL21C.GL_PIXEL_PACK_BUFFER_BINDING)
         val alignment = GL11C.glGetInteger(GL11C.GL_PACK_ALIGNMENT)
         val swapBytes = GL11C.glGetInteger(GL11C.GL_PACK_SWAP_BYTES)
@@ -492,7 +547,7 @@ object GlArtifactCapture {
         val skipPixels = GL11C.glGetInteger(GL11C.GL_PACK_SKIP_PIXELS)
         val skipRows = GL11C.glGetInteger(GL11C.GL_PACK_SKIP_ROWS)
         val skipImages = GL11C.glGetInteger(GL12C.GL_PACK_SKIP_IMAGES)
-        GL15C.glBindBuffer(GL21C.GL_PIXEL_PACK_BUFFER, 0)
+        GL15C.glBindBuffer(GL21C.GL_PIXEL_PACK_BUFFER, packBuffer)
         GL11C.glPixelStorei(GL11C.GL_PACK_ALIGNMENT, 1)
         GL11C.glPixelStorei(GL11C.GL_PACK_SWAP_BYTES, 0)
         GL11C.glPixelStorei(GL11C.GL_PACK_LSB_FIRST, 0)

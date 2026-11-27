@@ -20,6 +20,24 @@ import java.util.function.LongFunction
 
 class RenderedFrameClockTest {
     @Test
+    fun asynchronousCaptureKeepsTheSubmissionFrameAndDrainsTheTail() {
+        RenderedFrameClock().use { clock ->
+            val readback = CompletableFuture<CaptureResult>()
+            val submittedFrames = ArrayList<Long>()
+            val capture = clock.scheduleDeterministicTemporalCaptureAsync(1, CancellationToken.none()) { frame ->
+                submittedFrames.add(frame)
+                readback
+            }
+            repeat(6) { clock.renderedFrame() }
+            assertEquals(listOf(2L), submittedFrames)
+            assertFalse(capture.capture.toCompletableFuture().isDone)
+            readback.complete(CaptureResult(2, emptyList()))
+            assertEquals(2L, capture.terminalFrame.toCompletableFuture().join())
+            assertEquals(2L, capture.capture.toCompletableFuture().join().frameId)
+        }
+    }
+
+    @Test
     fun capturesOnlyAtTheRegisteredAbsoluteTarget() {
         val clock = RenderedFrameClock()
         val captures = ArrayList<Long>()

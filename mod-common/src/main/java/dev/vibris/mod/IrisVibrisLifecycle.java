@@ -1,5 +1,6 @@
 package dev.vibris.mod;
 
+import dev.luna5ama.vibris.capture.GlReadbackQueue;
 import dev.vibris.core.RenderedFrameClock;
 import dev.vibris.core.ThreadBoundVibrisRuntimeAdapter;
 import dev.vibris.core.VibrisBootstrap;
@@ -9,6 +10,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.LockSupport;
 
 public final class IrisVibrisLifecycle {
+	static final GlReadbackQueue READBACKS = new GlReadbackQueue();
 	private static final Object LOCK = new Object();
 	private static final int IDLE_FRAMERATE_LIMIT = 5;
 	private static final long IDLE_TIMEOUT_NANOS = TimeUnit.SECONDS.toNanos(15);
@@ -106,6 +108,7 @@ public final class IrisVibrisLifecycle {
 	}
 
 	public static void clientFrameTail(boolean renderedWorldFrame) {
+		READBACKS.poll();
 		if (renderedWorldFrame) renderedFrame();
 		IrisVibrisAutomation.clientFrameTail();
 	}
@@ -192,6 +195,7 @@ public final class IrisVibrisLifecycle {
 	}
 
 	public static void close() {
+		READBACKS.close();
 		synchronized (LOCK) {
 			VibrisBootstrap current = bootstrap;
 			WindowsGpuScheduling.Binding priority = gpuScheduling;
