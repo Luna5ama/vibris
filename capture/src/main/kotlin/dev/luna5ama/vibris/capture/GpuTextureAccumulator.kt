@@ -211,9 +211,7 @@ class GpuTextureAccumulator(
         cancellation: CancellationToken,
     ): CompletionStage<Array<FloatArray>> {
         check(sampled == request.frames)
-        return GlArtifactCapture.readTextureAsync(queue, if (luma) lumaState else state, 0, null, cancellation) {
-            it.floatLayers()
-        }
+        return GlArtifactCapture.readFloatArrayAsync(queue, if (luma) lumaState else state, cancellation)
     }
 
     fun readStates(luma: Boolean): Array<FloatArray> {

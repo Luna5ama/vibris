@@ -104,9 +104,26 @@ object GlArtifactCapture {
         region: CapturePlan.TextureRegion?,
         cancellation: CancellationToken,
         consume: Function<TextureReadback, T>,
+    ): CompletionStage<T> = enqueueTextureRead(
+        queue, textureId, mipLevel, regionLayout(textureId, mipLevel, region), cancellation, consume,
+    )
+
+    internal fun readFloatArrayAsync(queue: GlReadbackQueue, textureId: Int, cancellation: CancellationToken):
+        CompletionStage<Array<FloatArray>> = enqueueTextureRead(
+        queue, textureId, 0, textureLayout(textureId, 0, internalArray = true), cancellation,
+        TextureReadback::floatLayers,
+    )
+
+    private fun <T> enqueueTextureRead(
+        queue: GlReadbackQueue,
+        textureId: Int,
+        mipLevel: Int,
+        layout: TextureLayout,
+        cancellation: CancellationToken,
+        consume: Function<TextureReadback, T>,
     ): CompletionStage<T> {
-        val layout = regionLayout(textureId, mipLevel, region)
         val metadata = layout.metadata
+        val region = metadata.region
         requireAllocation(metadata.byteSize, "texture")
         return queue.submit(metadata.byteSize.toInt(), cancellation, { pbo ->
             GL42C.glMemoryBarrier(TEXTURE_READBACK_BARRIER_BITS)
@@ -310,9 +327,11 @@ object GlArtifactCapture {
         return BufferedImage(colorModel, raster, false, null)
     }
 
-    private fun textureLayout(textureId: Int, mipLevel: Int): TextureLayout {
+    private fun textureLayout(textureId: Int, mipLevel: Int, internalArray: Boolean = false): TextureLayout {
         val target = GL45C.glGetTextureParameteri(textureId, GL45C.GL_TEXTURE_TARGET)
-        require(target in supportedTargets) { "Unsupported texture target: ${enumName(target)}" }
+        require(target in supportedTargets || (internalArray && target == GL30C.GL_TEXTURE_2D_ARRAY)) {
+            "Unsupported texture target: ${enumName(target)}"
+        }
         require(GL45C.glGetTextureLevelParameteri(textureId, mipLevel, GL13C.GL_TEXTURE_COMPRESSED) == 0) {
             "Compressed texture export is unsupported"
         }
@@ -322,7 +341,8 @@ object GlArtifactCapture {
             else -> GL45C.glGetTextureLevelParameteri(textureId, mipLevel, GL11C.GL_TEXTURE_HEIGHT)
         }
         val depth = when (target) {
-            GL12C.GL_TEXTURE_3D -> GL45C.glGetTextureLevelParameteri(textureId, mipLevel, GL12C.GL_TEXTURE_DEPTH)
+            GL12C.GL_TEXTURE_3D, GL30C.GL_TEXTURE_2D_ARRAY ->
+                GL45C.glGetTextureLevelParameteri(textureId, mipLevel, GL12C.GL_TEXTURE_DEPTH)
             else -> 1
         }
         require(width > 0 && height > 0 && depth > 0) { "Texture has no requested mip image" }
