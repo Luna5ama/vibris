@@ -8,6 +8,7 @@ import org.lwjgl.opengl.GL32C
 import org.lwjgl.opengl.GL44C
 import org.lwjgl.opengl.GL45C
 import org.lwjgl.system.MemoryUtil
+import java.nio.Buffer
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.CancellationException
@@ -90,8 +91,14 @@ class GlReadbackQueue @JvmOverloads constructor(
                         } catch (exception: Throwable) {
                             failure = exception
                         } finally {
-                            cpu?.let(MemoryUtil::memFree)
-                            completed.add(slot)
+                            try {
+                                // Minecraft may load LWJGL 3.3, which only has the Buffer overload.
+                                cpu?.let { MemoryUtil.memFree(it as Buffer) }
+                            } catch (cleanup: Throwable) {
+                                if (failure == null) failure = cleanup else failure.addSuppressed(cleanup)
+                            } finally {
+                                completed.add(slot)
+                            }
                         }
                         if (failure == null) result.complete(value) else result.completeExceptionally(failure)
                     }
