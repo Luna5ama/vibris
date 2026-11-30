@@ -339,6 +339,35 @@ try
         throw "vibris_run_actions did not retain the request-scoped workspace identity."
     }
 
+    $actionTool = $toolsResponse.result.tools | Where-Object { $_.name -ceq "vibris_run_actions" }
+    $hudMode = $actionTool.inputSchema.properties.hud_mode
+    if ($hudMode.default -cne "f1" -or @($hudMode.enum) -cnotcontains "hud_only")
+    {
+        throw "tools/list omitted HUD-only presentation or its F1 default."
+    }
+    $hudOnlyRequest = [pscustomobject] @{
+        jsonrpc = "2.0"
+        id = 6
+        method = "tools/call"
+        params = @{
+            name = $actionTool.name
+            arguments = @{
+                worktree_root = $workspace
+                preset_id = "default"
+                hud_mode = $hudMode.enum | Where-Object { $_ -ceq "hud_only" }
+                actions = @(@{ type = "inspect_shader" })
+            }
+        }
+    }
+    $hudOnly = Invoke-Mcp -Messages @($messages[0], $initializedNotification, $hudOnlyRequest)
+    $hudOnlyResult = Get-ToolPayload (Get-Response -Responses $hudOnly.Responses -Id 6)
+    $observedJob = Get-Content -LiteralPath (Join-Path $serverRoot "hud-only-job.txt") -Raw
+    if ([string]::IsNullOrWhiteSpace($observedJob) -or
+        @(Get-NamedValue -Value $hudOnlyResult -Name "job_id") -cnotcontains $observedJob)
+    {
+        throw "The stdio client's HUD-only job did not reach gRPC with the advertised mode."
+    }
+
     $restartRequests = @($messages | Where-Object { $_.id -in @(1, 3) })
     $restartMessages = @($restartRequests[0], $initializedNotification, $restartRequests[1])
     $second = Invoke-Mcp -Messages $restartMessages
@@ -347,7 +376,7 @@ try
     {
         throw "Native stdio MCP restart did not preserve the durable workspace identity."
     }
-    Write-Output "PASS tools=10 schema_version=2 workspace_id=$workspaceId grpc_status=test-save request_scoped=true"
+    Write-Output "PASS tools=$($listed.Count) schema_version=2 workspace_id=$workspaceId grpc_status=test-save request_scoped=true hud_only=true"
 }
 finally
 {

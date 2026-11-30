@@ -31,6 +31,7 @@ public abstract class MixinGameRendererVibris {
 		target = "Lnet/minecraft/client/gui/render/GuiRenderer;render(Lcom/mojang/blaze3d/buffers/GpuBufferSlice;)V"),
 		require = 1, expect = 1)
 	private void vibris$renderFlameGraph(DeltaTracker deltaTracker, boolean tick, CallbackInfo ci) {
+		if (IrisVibrisLifecycle.suppressJobHud()) return;
 		GuiGraphics graphics = new GuiGraphics(minecraft, guiRenderState, 0, 0);
 		graphics.nextStratum();
 		VibrisClient.flameGraph().render(graphics);

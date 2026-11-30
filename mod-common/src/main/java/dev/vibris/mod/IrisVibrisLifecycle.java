@@ -129,6 +129,11 @@ public final class IrisVibrisLifecycle {
 		return jobActive;
 	}
 
+	public static boolean suppressJobHud() {
+		MinecraftVibrisRuntimeHost current = host;
+		return current != null && current.suppressJobHud();
+	}
+
 	public static void windowFocusChanged(boolean focused) {
 		windowFocused = focused;
 		if (focused) wakeIdleWait();

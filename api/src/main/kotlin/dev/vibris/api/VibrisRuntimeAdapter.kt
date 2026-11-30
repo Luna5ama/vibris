@@ -8,6 +8,7 @@ interface VibrisRuntimeAdapter : AutoCloseable {
     fun supportsCameraTranslation(): Boolean = false
 
     fun supportsWorldUnfreeze(): Boolean = false
+    fun supportsHudOnly(): Boolean = false
 
     fun cameraMotion(
         request: CameraMotionPlan,
@@ -56,6 +57,13 @@ interface VibrisRuntimeAdapter : AutoCloseable {
         cancellation: CancellationToken,
     ): CompletionStage<ReloadResult>
 
+    /** Reloads during restoration, after the world sequence has been closed. */
+    fun reloadVibrisShaderpack(
+        config: Map<String, String>?,
+        cancellation: CancellationToken,
+        hudMode: HudMode,
+    ): CompletionStage<ReloadResult> = reloadVibrisShaderpack(config, cancellation)
+
     fun getCompileCatalog(cancellation: CancellationToken): CompletionStage<CompileCatalog>
 
     fun resetTemporalState(cancellation: CancellationToken): CompletionStage<TemporalResetResult>
@@ -89,6 +97,16 @@ interface VibrisRuntimeAdapter : AutoCloseable {
         }
 
     fun endDeterministicSequence(cancellation: CancellationToken): CompletionStage<Void>
+
+    fun beginWorldSequence(
+        cancellation: CancellationToken,
+        unfreezeWorld: Boolean,
+        hudMode: HudMode,
+    ): CompletionStage<Void> =
+        if (hudMode == HudMode.F1) beginWorldSequence(cancellation, unfreezeWorld)
+        else java.util.concurrent.CompletableFuture.failedFuture(
+            UnsupportedOperationException("This runtime does not support hud_mode=hud_only."),
+        )
 
     fun captureAfterPass(
         request: CapturePlan.AfterPassRequest,

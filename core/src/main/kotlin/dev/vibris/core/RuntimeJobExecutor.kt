@@ -10,6 +10,7 @@ import dev.vibris.api.DeterministicTemporalCapturePlanner
 import dev.vibris.api.DeterministicTemporalCaptureReloaded
 import dev.vibris.api.DeterministicTemporalCaptureRequest
 import dev.vibris.api.EffectiveShaderSettings
+import dev.vibris.api.HudMode
 import dev.vibris.api.ReloadResult
 import dev.vibris.api.SceneContext
 import dev.vibris.api.TemporalResetResult
@@ -17,6 +18,7 @@ import dev.vibris.api.VibrisRuntimeAdapter
 import dev.vibris.protocol.v2.ActionReceipt
 import dev.vibris.protocol.v2.ArtifactMetadata
 import dev.vibris.protocol.v2.ErrorCode
+import dev.vibris.protocol.v2.HudMode.HUD_MODE_HUD_ONLY
 import dev.vibris.protocol.v2.JobCompleted
 import dev.vibris.protocol.v2.JobResult
 import dev.vibris.protocol.v2.JobStage
@@ -1040,7 +1042,7 @@ internal class RuntimeJobExecutor @JvmOverloads constructor(
         probe.event(job.requestId, "RESTORING_RUNTIME_STATE")
         val restoreStarted = System.nanoTime()
         return try {
-            val actual = restore(isolation.snapshot)
+            val actual = restore(isolation.snapshot, job.hudMode())
             isolation.successReceipt(actual, true)
         } catch (failure: Exception) {
             activator.markNotReady()
@@ -1060,6 +1062,7 @@ internal class RuntimeJobExecutor @JvmOverloads constructor(
                 jobId = job.submission.jobId,
                 requestId = job.requestId,
                 workspaceId = job.workspaceId,
+                hudMode = job.hudMode(),
                 startedAtUnixMs = System.currentTimeMillis(),
                 lastReceipt = receipt,
                 cleanupBarrier = (failure as? Failure)?.cleanupBarrier,
@@ -1097,6 +1100,7 @@ internal class RuntimeJobExecutor @JvmOverloads constructor(
             jobId = job.submission.jobId,
             requestId = job.requestId,
             workspaceId = job.workspaceId,
+            hudMode = job.hudMode(),
             startedAtUnixMs = System.currentTimeMillis(),
             lastReceipt = receipt,
             cleanupBarrier = failure.cleanupBarrier,
@@ -1145,7 +1149,7 @@ internal class RuntimeJobExecutor @JvmOverloads constructor(
                 restoreAwait(barrier, operation = "the previous restoration operation")
                 recovery.cleanupBarrier = null
             }
-            val actual = restore(recovery.isolation.snapshot, markReady = true)
+            val actual = restore(recovery.isolation.snapshot, recovery.hudMode, markReady = true)
             val receipt = recovery.isolation.successReceipt(actual, true)
             recovery.isolation.release(activator)
             activator.release(recovery.heldSources)
@@ -1184,6 +1188,7 @@ internal class RuntimeJobExecutor @JvmOverloads constructor(
     @Throws(Exception::class)
     private fun restore(
         expected: BenchmarkCaseIsolation.Snapshot,
+        hudMode: HudMode,
         markReady: Boolean = false,
     ): BenchmarkCaseIsolation.Snapshot {
         val currentSource = activator.activeSnapshot()
@@ -1197,7 +1202,7 @@ internal class RuntimeJobExecutor @JvmOverloads constructor(
                 activeShaderSettings = expected.shaderSettings
             } else {
                 val reload = restoreOperation("shader reload", shaderRestorationTimeout) { cancellation ->
-                    runtime.reloadVibrisShaderpack(expected.shaderSettings!!.values(), cancellation)
+                    runtime.reloadVibrisShaderpack(expected.shaderSettings!!.values(), cancellation, hudMode)
                 }
                 check(reload.successful) { "The safe shader source or settings could not be reloaded." }
                 activeShaderSettings = reload.effectiveSettings
@@ -1289,8 +1294,10 @@ internal class RuntimeJobExecutor @JvmOverloads constructor(
 
     @Throws(Failure::class)
     fun beginDeterministicSequence(job: CoreJob, deadline: Long) {
-        await(runtime.beginWorldSequence(job.cancellation.token(), job.submission.unfreezeWorld), job, deadline)
+        await(runtime.beginWorldSequence(job.cancellation.token(), job.submission.unfreezeWorld, job.hudMode()), job, deadline)
     }
+
+    private fun CoreJob.hudMode(): HudMode = if (submission.hudMode == HUD_MODE_HUD_ONLY) HudMode.HUD_ONLY else HudMode.F1
 
     @Throws(Failure::class)
     fun endDeterministicSequence() {
@@ -1477,6 +1484,7 @@ internal class RuntimeJobExecutor @JvmOverloads constructor(
         val jobId: String,
         val requestId: String,
         val workspaceId: String,
+        val hudMode: HudMode,
         val startedAtUnixMs: Long,
         @Volatile var attemptCount: Int = 0,
         @Volatile var lastReceipt: RestorationReceipt,

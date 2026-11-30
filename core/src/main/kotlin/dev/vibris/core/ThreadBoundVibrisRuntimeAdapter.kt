@@ -2,6 +2,7 @@ package dev.vibris.core
 
 import dev.vibris.api.ArtifactSink
 import dev.vibris.api.CancellationToken
+import dev.vibris.api.HudMode
 import dev.vibris.api.CapturePlan
 import dev.vibris.api.CaptureResult
 import dev.vibris.api.CompileCatalog
@@ -48,6 +49,7 @@ class ThreadBoundVibrisRuntimeAdapter @JvmOverloads constructor(
     override fun supportsCameraTranslation(): Boolean = host.supportsCameraTranslation()
 
     override fun supportsWorldUnfreeze(): Boolean = host.supportsWorldUnfreeze()
+    override fun supportsHudOnly(): Boolean = host.supportsHudOnly()
 
     override fun cameraMotion(
         request: dev.vibris.api.CameraMotionPlan,
@@ -98,11 +100,17 @@ class ThreadBoundVibrisRuntimeAdapter @JvmOverloads constructor(
     override fun reloadVibrisShaderpack(
         config: Map<String, String>?,
         cancellation: CancellationToken,
+    ): CompletionStage<ReloadResult> = reloadVibrisShaderpack(config, cancellation, HudMode.F1)
+
+    override fun reloadVibrisShaderpack(
+        config: Map<String, String>?,
+        cancellation: CancellationToken,
+        hudMode: HudMode,
     ): CompletionStage<ReloadResult> =
         trackActivity {
             onClient(
                 Supplier {
-                    val result = host.reload(config, cancellation)
+                    val result = host.reload(config, cancellation, hudMode)
                     if (result.successful) {
                         catalog = host.resourceCatalog(frames.currentFrame())
                     }
@@ -197,6 +205,11 @@ class ThreadBoundVibrisRuntimeAdapter @JvmOverloads constructor(
 
     override fun beginWorldSequence(cancellation: CancellationToken, unfreezeWorld: Boolean): CompletionStage<Void> =
         trackActivity { onClientTask(Runnable { host.beginWorldSequence(cancellation, unfreezeWorld) }, cancellation) }
+
+    override fun beginWorldSequence(cancellation: CancellationToken, unfreezeWorld: Boolean, hudMode: HudMode):
+        CompletionStage<Void> = trackActivity {
+        onClientTask(Runnable { host.beginWorldSequence(cancellation, unfreezeWorld, hudMode) }, cancellation)
+    }
 
     override fun endDeterministicSequence(cancellation: CancellationToken): CompletionStage<Void> =
         trackActivity { onClientTask(Runnable { host.endDeterministicSequence(cancellation) }, cancellation) }

@@ -291,6 +291,15 @@ class VibrisCoreEngine internal constructor(
             failImmediate(session, message, ErrorCode.ERROR_CODE_INVALID_REQUEST, "Job envelope is inconsistent.")
             return
         }
+        val hudMode = submission.hudMode
+        if (hudMode == dev.vibris.protocol.v2.HudMode.UNRECOGNIZED ||
+            (hudMode == dev.vibris.protocol.v2.HudMode.HUD_MODE_HUD_ONLY &&
+                (submission.hasRecoverRuntime() || !runtime.supportsHudOnly()))
+        ) {
+            failImmediate(session, message, ErrorCode.ERROR_CODE_INVALID_REQUEST,
+                "The requested HUD mode is unsupported for this job or runtime.")
+            return
+        }
         var candidates: List<SourceRegistry.Candidate> = emptyList()
         var validationFailure: SourceRegistry.Failure? = null
         val recovery = submission.hasRecoverRuntime()

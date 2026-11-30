@@ -26,6 +26,13 @@ Json closed_object(Json properties, std::initializer_list<const char*> required 
 }
 
 Json enum_string(std::initializer_list<const char*> values) { return Json{{"type", "string"}, {"enum", values}}; }
+
+Json hud_mode_schema() {
+    auto value = enum_string({"f1", "hud_only"});
+    value["default"] = "f1";
+    value["description"] = "f1 hides the HUD and first-person hands. hud_only hides the HUD and keeps hands and held items.";
+    return value;
+}
 Json bounded_integer(std::uint64_t minimum, std::uint64_t maximum) {
     return Json{{"type", "integer"}, {"minimum", minimum}, {"maximum", maximum}};
 }
@@ -240,6 +247,7 @@ Json recipe_schema() {
         {"max_retries", max_retries},
         {"execution", execution},
         {"restore_state", restore_policy_schema()},
+        {"hud_mode", hud_mode_schema()},
         {"result_csv", {{"type", "boolean"}}},
         {"screenshot_format", enum_string({"png"})},
         {"screenshot", {{"type", "boolean"}}},
@@ -275,7 +283,7 @@ Json action_schema() {
                                       {"config_id", {{"type", "string"}, {"minLength", 1}}}},
                                      {"type", "source_id", "config_id"});
     load_shader["description"] =
-        "Closes any open screen, hides the HUD, loads the selected source and config, reloads the shader pipeline, "
+        "Closes any open screen, loads the selected source and config, reloads the shader pipeline, "
         "applies the request-scoped scene, resets temporal counters, and returns the resulting shader state, errors, "
         "and structured reload diagnostics.";
     return one_of({
@@ -478,7 +486,8 @@ Json build_definitions() {
                    "an idle lease between images. restore_state defaults to preserve the final source/config on "
                    "success, failure, and cancellation. "
                    "Explicit restore_state can request a return to the previous state. Set unfreeze_world=true to "
-                   "advance world ticks while this job owns the runtime.",
+                   "advance world ticks while this job owns the runtime. hud_mode defaults to f1 (HUD and hands hidden); "
+                   "set hud_only to hide the HUD while keeping first-person hands and held items.",
                    scoped(closed_object({{"sources", named_sources_schema()},
                                          {"presets", Json{{"type", "array"}, {"items", {{"type", "string"}, {"minLength", 1}}},
                                              {"minItems", 1}, {"maxItems", 32}, {"uniqueItems", true}}},
@@ -486,6 +495,7 @@ Json build_definitions() {
                                          {"configs", named_configs_schema()},
                                          {"execution", enum_string({"sync", "async"})},
                                          {"restore_state", restore_policy_schema()},
+                                         {"hud_mode", hud_mode_schema()},
                                          {"unfreeze_world", {{"type", "boolean"}, {"default", false}}},
                                          {"actions", {{"type", "array"}, {"items", action_schema()}, {"maxItems", 64}}}},
                                         {"actions"}), true), false),
@@ -504,6 +514,7 @@ Json build_definitions() {
                                          {"configs", named_configs_schema()},
                                          {"matrix", matrix_axes_schema()},
                                          {"restore_state", restore_policy_schema()},
+                                         {"hud_mode", hud_mode_schema()},
                                          {"unfreeze_world", {{"type", "boolean"}, {"default", false}}},
                                          {"execution", enum_string({"sync", "async"})},
                                          {"actions", {{"type", "array"}, {"items", action_schema()}, {"maxItems", 64}}}},

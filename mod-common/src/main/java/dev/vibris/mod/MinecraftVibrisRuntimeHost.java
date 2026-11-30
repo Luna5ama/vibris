@@ -20,6 +20,7 @@ import dev.vibris.api.DeterministicTemporalCapturePlanner;
 import dev.vibris.api.DeterministicTemporalCapturePlanning;
 import dev.vibris.api.DeterministicTemporalCaptureReloaded;
 import dev.vibris.api.DeterministicTemporalCaptureRequest;
+import dev.vibris.api.HudMode;
 import dev.vibris.api.RuntimeAction;
 import dev.vibris.api.ReloadResult;
 import dev.vibris.api.ResourceCatalog;
@@ -58,6 +59,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class MinecraftVibrisRuntimeHost implements VibrisRuntimeHost {
 	private final Minecraft minecraft;
+	private final JobHud jobHud;
 	private final MinecraftContextController contexts;
 	private final VibrisPresetCatalog presets;
 	private final MinecraftVibrisCapture capture;
@@ -74,6 +76,7 @@ public final class MinecraftVibrisRuntimeHost implements VibrisRuntimeHost {
 
 	public MinecraftVibrisRuntimeHost(Path gameDirectory) throws IOException {
 		minecraft = Minecraft.getInstance();
+		jobHud = new JobHud(() -> minecraft.options.hideGui, hidden -> minecraft.options.hideGui = hidden);
 		presets = VibrisPresetCatalog.load(gameDirectory.resolve("config/vibris/presets.json"));
 		contexts = new MinecraftContextController(minecraft, presets);
 		capture = new MinecraftVibrisCapture(minecraft);
@@ -105,6 +108,11 @@ public final class MinecraftVibrisRuntimeHost implements VibrisRuntimeHost {
 
 	@Override
 	public boolean supportsWorldUnfreeze() { return true; }
+
+	@Override
+	public boolean supportsHudOnly() { return true; }
+
+	boolean suppressJobHud() { return jobHud.suppressHud(); }
 
 	@Override
 	public CompletionStage<CameraMotionResult> cameraMotion(CameraMotionPlan request, List<CapturePlan> plans,
@@ -359,18 +367,25 @@ public final class MinecraftVibrisRuntimeHost implements VibrisRuntimeHost {
 
 	@Override
 	public void beginWorldSequence(CancellationToken cancellation, boolean unfreezeWorld) {
+		beginWorldSequence(cancellation, unfreezeWorld, HudMode.F1);
+	}
+
+	@Override
+	public void beginWorldSequence(CancellationToken cancellation, boolean unfreezeWorld, HudMode hudMode) {
 		cancellation.throwIfCancellationRequested();
 		if (deterministicSequence) {
 			throw new IllegalStateException("A deterministic runtime sequence is already active");
 		}
 		if (unfreezeWorld) worldSimulation.apply(minecraft, false);
 		else worldSimulation.applyIfSettled(minecraft, true);
+		jobHud.begin(hudMode);
 		this.unfreezeWorld = unfreezeWorld;
 		deterministicSequence = true;
 	}
 
 	@Override
 	public void endDeterministicSequence(CancellationToken cancellation) {
+		jobHud.close();
 		cancellation.throwIfCancellationRequested();
 		Throwable failure = cameraMotion == null ? null : closeCaptureScope(cameraMotion);
 		try {
@@ -390,9 +405,14 @@ public final class MinecraftVibrisRuntimeHost implements VibrisRuntimeHost {
 
 	@Override
 	public ReloadResult reload(Map<String, String> config, CancellationToken cancellation) {
+		return reload(config, cancellation, HudMode.F1);
+	}
+
+	@Override
+	public ReloadResult reload(Map<String, String> config, CancellationToken cancellation, HudMode hudMode) {
 		cancellation.throwIfCancellationRequested();
 		minecraft.setScreen(null);
-		minecraft.options.hideGui = true;
+		jobHud.beforeReload(hudMode);
 		if (config != null) {
 			writeShaderConfig(config);
 		}
@@ -1176,6 +1196,7 @@ public final class MinecraftVibrisRuntimeHost implements VibrisRuntimeHost {
 
 	@Override
 	public void close() {
+		jobHud.close();
 		if (cameraMotion != null) cameraMotion.close();
 		closed = true;
 		presets.close();

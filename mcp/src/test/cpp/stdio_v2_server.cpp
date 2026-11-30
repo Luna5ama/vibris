@@ -61,6 +61,7 @@ public:
         version(*response->mutable_protocol_version());
         auto* server = response->mutable_server();
         server->set_server_version("2.0.0-stdio-fixture");
+        server->add_capabilities(proto::CAPABILITY_HUD_ONLY);
         server->set_pending_source_root(pending_root_.string());
         server->mutable_limits()->set_max_source_bytes(64ULL * 1024ULL * 1024ULL);
         server->mutable_limits()->set_max_source_files(100'000);
@@ -128,12 +129,17 @@ public:
         hello.set_message_id("server-hello");
         hello.set_workspace_id(request.workspace_id());
         hello.mutable_server_hello()->set_server_version("2.0.0-stdio-fixture");
+        hello.mutable_server_hello()->add_capabilities(proto::CAPABILITY_HUD_ONLY);
         fill_status(*hello.mutable_server_hello()->mutable_status());
         if (!stream->Write(hello)) return {grpc::StatusCode::UNAVAILABLE, "hello write failed"};
 
         while (stream->Read(&request)) {
             if (!request.has_protocol_version() || !supported(request.protocol_version())) return unsupported();
             if (!request.has_submit_job()) continue;
+            if (request.submit_job().job().hud_mode() == proto::HUD_MODE_HUD_ONLY) {
+                std::ofstream observed(pending_root_.parent_path() / "hud-only-job.txt");
+                observed << request.submit_job().job().job_id();
+            }
             proto::ServerMessage completed;
             version(*completed.mutable_protocol_version());
             completed.set_message_id("completed-" + request.request_id());

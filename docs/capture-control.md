@@ -244,6 +244,26 @@ While idle, manual `tick freeze`, `tick unfreeze` and `time set` commands use th
 the world again when the job finishes, fails, or is cancelled. A durable matrix applies the same
 option to each scheduled runtime lease and returns to the frozen default between leases.
 
+`vibris_run_actions`, `vibris_run_matrix`, and rendering recipes on `vibris_run_recipe` accept the optional
+top-level `hud_mode`. The default `f1` hides the HUD and first-person hands during the job. If the default job
+reloads the shader, Minecraft stays in F1 afterward, as it did before. `hud_only` suppresses HUD, saving, toast,
+debug, subtitle, and Vibris overlay drawing while allowing vanilla and Iris to render first-person hands and held
+items normally. In this mode Vibris restores the previous F1 option when it releases the job, including after a
+failure or cancellation. The connected runtime must advertise `CAPABILITY_HUD_ONLY`.
+
+Example `vibris_run_recipe` arguments for Alpha Piscium using the caller's workspace source and pack defaults:
+
+```json
+{
+  "worktree_root": "I:/code/mcshaders/Alpha-Piscium",
+  "preset_id": "non-cube-1-720p",
+  "recipe": "load_and_screenshot",
+  "source": {"kind": "workspace"},
+  "warmup_frames": 32,
+  "hud_mode": "hud_only"
+}
+```
+
 Jobs keep their final world, shader source, and settings after success, failure, or cancellation. Benchmark,
 profile-matrix, compile-validation, preview, and camera-motion jobs do not automatically return to their starting
 state. Requested loads still apply the target scene and reset temporal history as required for the measurement.

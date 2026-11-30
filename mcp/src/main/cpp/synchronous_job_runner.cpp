@@ -998,6 +998,11 @@ std::optional<bool> SynchronousJobRunner::job_present(
 ToolOutcome SynchronousJobRunner::submit_once(std::string_view tool_name, const Json& arguments,
     const proto::ServerHello& server, const proto::SceneContext& context,
     const SynchronousJobControl& control) {
+    if (arguments.value("hud_mode", std::string("f1")) == "hud_only" &&
+        std::find(server.capabilities().begin(), server.capabilities().end(),
+            proto::CAPABILITY_HUD_ONLY) == server.capabilities().end()) {
+        return ToolFailure{"UNSUPPORTED_HUD_MODE", "The connected runtime does not support hud_mode=hud_only.", false};
+    }
     if (const auto actions = arguments.find("actions"); actions != arguments.end() && actions->is_array() &&
         std::any_of(actions->begin(), actions->end(), [](const Json& action) {
             return action.value("type", std::string{}) == "camera_motion";

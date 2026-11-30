@@ -38,6 +38,7 @@ enum Capability {
     CAPABILITY_CAMERA_MOTION = 12;
     CAPABILITY_CAMERA_TRANSLATION = 13;
     CAPABILITY_WORLD_UNFREEZE = 14;
+    CAPABILITY_HUD_ONLY = 15;
 }
 
 message ClientMessage {
@@ -457,6 +458,11 @@ message SubmitJob {
     JobSpec job = 1;
 }
 
+enum HudMode {
+    HUD_MODE_F1 = 0;
+    HUD_MODE_HUD_ONLY = 1;
+}
+
 message JobSpec {
     string job_id = 1;
     string preset_id = 2;
@@ -470,6 +476,7 @@ message JobSpec {
     bool unfreeze_world = 10;
     // 1..4 for a predeclared paired timing round, zero for independent jobs.
     uint32 timing_block_slot = 11;
+    HudMode hud_mode = 12;
     oneof workload {
         ActionSequence action_sequence = 20;
         MatrixRequest matrix = 21;

@@ -101,6 +101,28 @@ void ordinary_actions_preserve_the_final_runtime_state_by_default() {
 		"ordinary jobs did not preserve the final runtime state by default");
 }
 
+void hud_mode_defaults_to_f1_and_encodes_hud_only() {
+	Json arguments{{"actions", Json::array({{{"type", "reset_temporal_state"}}})}};
+	const auto build = [&] {
+		return JobProtocol::request("vibris_run_actions", arguments, config(), scene(), {}, std::string(request_id));
+	};
+	require(build().submit_job().job().hud_mode() == proto::HUD_MODE_F1,
+		"legacy requests must keep F1 presentation");
+	arguments["hud_mode"] = "hud_only";
+	require(build().submit_job().job().hud_mode() == proto::HUD_MODE_HUD_ONLY,
+		"HUD-only presentation was not encoded");
+	arguments["hud_mode"] = "f1";
+	require(build().submit_job().job().hud_mode() == proto::HUD_MODE_F1,
+		"explicit F1 must match the legacy default");
+	arguments["hud_mode"] = "unknown";
+	try {
+		build();
+	} catch (const std::invalid_argument&) {
+		return;
+	}
+	throw std::runtime_error("unsupported HUD presentation reached the protocol");
+}
+
 void explicit_load_action_uses_declared_v2_ids() {
 	const Json arguments{
 		{"sources", Json::array({{{"id", "candidate"}, {"kind", "workspace"}}})},
@@ -547,6 +569,7 @@ int main() {
 		camera_motion_is_typed_without_global_restoration();
 		strict_v2_request_contains_typed_texture_and_buffer_actions();
 		ordinary_actions_preserve_the_final_runtime_state_by_default();
+		hud_mode_defaults_to_f1_and_encodes_hud_only();
 		explicit_load_action_uses_declared_v2_ids();
 		missing_config_values_use_pack_defaults();
 		omitted_recipe_config_uses_pack_defaults();

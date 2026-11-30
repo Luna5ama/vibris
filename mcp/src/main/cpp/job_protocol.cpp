@@ -584,6 +584,9 @@ proto::ClientMessage JobProtocol::request(const std::string_view tool_name, cons
     job->set_job_id(request_id);
     job->set_preset_id(arguments.value("preset_id", std::string{}));
     job->set_unfreeze_world(arguments.value("unfreeze_world", false));
+    const auto hud_mode = arguments.value("hud_mode", std::string("f1"));
+    if (hud_mode == "hud_only") job->set_hud_mode(proto::HUD_MODE_HUD_ONLY);
+    else if (hud_mode != "f1") throw std::invalid_argument("hud_mode must be f1 or hud_only");
     auto group = arguments.value("__vibris_workflow_id", std::string{});
     if (arguments.contains("__vibris_timing_block")) {
         group += "/" + arguments.at("__vibris_timing_block").get<std::string>();

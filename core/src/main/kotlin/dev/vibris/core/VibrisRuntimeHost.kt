@@ -2,6 +2,7 @@ package dev.vibris.core
 
 import dev.vibris.api.ArtifactSink
 import dev.vibris.api.CancellationToken
+import dev.vibris.api.HudMode
 import dev.vibris.api.CapturePlan
 import dev.vibris.api.CaptureResult
 import dev.vibris.api.CompileCatalog
@@ -25,6 +26,7 @@ interface VibrisRuntimeHost : AutoCloseable {
     fun supportsCameraTranslation(): Boolean = false
 
     fun supportsWorldUnfreeze(): Boolean = false
+    fun supportsHudOnly(): Boolean = false
 
     fun cameraMotion(
         request: dev.vibris.api.CameraMotionPlan,
@@ -57,6 +59,9 @@ interface VibrisRuntimeHost : AutoCloseable {
 
     fun reload(config: Map<String, String>?, cancellation: CancellationToken): ReloadResult
 
+    fun reload(config: Map<String, String>?, cancellation: CancellationToken, hudMode: HudMode): ReloadResult =
+        reload(config, cancellation)
+
     fun compileCatalog(cancellation: CancellationToken): CompileCatalog
 
     fun resetTemporal(cancellation: CancellationToken): TemporalResetResult
@@ -77,6 +82,11 @@ interface VibrisRuntimeHost : AutoCloseable {
     }
 
     fun endDeterministicSequence(cancellation: CancellationToken)
+
+    fun beginWorldSequence(cancellation: CancellationToken, unfreezeWorld: Boolean, hudMode: HudMode) {
+        if (hudMode != HudMode.F1) throw UnsupportedOperationException("This host does not support hud_mode=hud_only.")
+        beginWorldSequence(cancellation, unfreezeWorld)
+    }
 
     fun resourceCatalog(frameId: Long): ResourceCatalog
 

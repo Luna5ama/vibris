@@ -432,7 +432,7 @@ Json profile_matrix_steps(const Json& arguments, std::string_view job_id) {
 				{"__vibris_config_id", config_id}, {"__vibris_workflow_id", job_id},
 				{"__vibris_result_kind", "profile_matrix"}};
 			for (const auto* field : {"warmup_frames", "result_detail", "metric_filter", "statistics",
-				"converted_units", "max_retries", "result_csv", "preset_id", "restore_state", "__vibris_scene_context",
+				"converted_units", "max_retries", "result_csv", "preset_id", "restore_state", "hud_mode", "__vibris_scene_context",
 				"__vibris_preset"}) {
 				if (arguments.contains(field)) nested[field] = arguments.at(field);
 			}
@@ -485,7 +485,7 @@ Json compile_validation_steps(const Json& arguments, std::string_view job_id) {
 				{"__vibris_config_id", config_id}, {"__vibris_workflow_id", job_id},
 				{"__vibris_result_kind", "compile_validate"}};
 			for (const auto* field : {"baseline", "baseline_config", "result_csv", "converted_units",
-				"preset_id", "restore_state", "__vibris_scene_context", "__vibris_preset"}) {
+				"preset_id", "restore_state", "hud_mode", "__vibris_scene_context", "__vibris_preset"}) {
 				if (arguments.contains(field)) nested[field] = arguments.at(field);
 			}
 			if (config.contains("values")) nested["config"] = config.at("values");

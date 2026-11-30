@@ -12,6 +12,7 @@ import dev.vibris.api.DeterministicTemporalCapturePlanning;
 import dev.vibris.api.DeterministicTemporalCaptureReloaded;
 import dev.vibris.api.DeterministicTemporalCaptureRequest;
 import dev.vibris.api.EffectiveShaderSettings;
+import dev.vibris.api.HudMode;
 import dev.vibris.api.ReloadResult;
 import dev.vibris.api.ResourceCatalog;
 import dev.vibris.api.RuntimeStatus;
@@ -33,6 +34,8 @@ import java.util.function.Function;
 
 final class RuntimeTestAdapter implements VibrisRuntimeAdapter {
     final List<String> events = new ArrayList<>();
+    final List<HudMode> sequenceHudModes = new ArrayList<>();
+    final List<HudMode> restorationHudModes = new ArrayList<>();
     final ArrayDeque<ReloadResult> reloads = new ArrayDeque<>();
     final ArrayDeque<Function<CancellationToken, CompletionStage<ReloadResult>>> reloadOperations =
         new ArrayDeque<>();
@@ -116,6 +119,14 @@ final class RuntimeTestAdapter implements VibrisRuntimeAdapter {
         lastContext = context;
         contexts.add(context);
         return completed(cancellation, ContextApplyResult.success(context));
+    }
+
+    @Override
+    public CompletionStage<ReloadResult> reloadVibrisShaderpack(
+        Map<String, String> config, CancellationToken cancellation, HudMode hudMode
+    ) {
+        restorationHudModes.add(hudMode);
+        return reloadVibrisShaderpack(config, cancellation);
     }
 
     @Override
@@ -239,6 +250,14 @@ final class RuntimeTestAdapter implements VibrisRuntimeAdapter {
             deterministicPhaseActive = false;
             return CompletableFuture.failedFuture(exception);
         }
+    }
+
+    @Override
+    public CompletionStage<Void> beginWorldSequence(
+        CancellationToken cancellation, boolean unfreezeWorld, HudMode hudMode
+    ) {
+        sequenceHudModes.add(hudMode);
+        return beginWorldSequence(cancellation, unfreezeWorld);
     }
 
     @Override

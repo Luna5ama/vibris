@@ -9,6 +9,8 @@
     "MixinGlProgramVibris",
     "FrameCounterAccess",
     "MixinGameRendererVibris",
+    "MixinJobHud",
+    "MixinJobToasts",
     "MixinKeyboardHandler_VibrisInputBlock",
     "MixinLevelLoadingScreen_VibrisTrackerRelease",
     "MixinLevelLoadTracker_VibrisServerViewRelease",

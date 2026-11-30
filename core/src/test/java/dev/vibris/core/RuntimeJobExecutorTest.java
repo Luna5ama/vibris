@@ -14,6 +14,7 @@ import dev.vibris.protocol.v2.CompileValidationRequest;
 import dev.vibris.protocol.v2.JobSpec;
 import dev.vibris.protocol.v2.InspectShader;
 import dev.vibris.protocol.v2.GetGpuMetrics;
+import dev.vibris.protocol.v2.HudMode;
 import dev.vibris.protocol.v2.LoadShader;
 import dev.vibris.protocol.v2.PreparedSourceRef;
 import dev.vibris.protocol.v2.ReceiptStatus;
@@ -121,6 +122,25 @@ class RuntimeJobExecutorTest {
         assertEquals("test-driver", provenance.getEnvironment().getDriverVersion());
         assertEquals(dev.vibris.protocol.v2.VcsCheckoutState.VCS_CHECKOUT_STATE_ATTACHED,
             provenance.getVcsCheckoutState());
+    }
+
+    @Test
+    void hudModeReachesEachSequenceAndItsExplicitRestoration() throws Exception {
+        Fixture fixture = new Fixture();
+        Source baseline = fixture.source("baseline");
+        fixture.executor.execute(fixture.loadJob(baseline), ignored -> {});
+        Source candidate = fixture.source("candidate");
+        Action loadCandidate = Action.newBuilder().setLoadShader(LoadShader.newBuilder()
+            .setSourceUuid(candidate.uuid).setSourceId("source").setConfigId("config")
+            .setConfig(ShaderConfig.newBuilder().setPreserveCurrent(true))).build();
+        fixture.executor.execute(fixture.job(candidate, ActionSequence.newBuilder().addActions(loadCandidate).build(),
+            true, HudMode.HUD_MODE_HUD_ONLY), ignored -> {});
+        fixture.executor.execute(fixture.loadJob(baseline), ignored -> {});
+
+        assertEquals(List.of(dev.vibris.api.HudMode.F1, dev.vibris.api.HudMode.HUD_ONLY, dev.vibris.api.HudMode.F1),
+            fixture.runtime.sequenceHudModes);
+        assertEquals(List.of(dev.vibris.api.HudMode.HUD_ONLY), fixture.runtime.restorationHudModes);
+        assertEquals(baseline.uuid, fixture.registry.activeUuid());
     }
 
     @Test
@@ -666,6 +686,10 @@ class RuntimeJobExecutorTest {
         }
 
         CoreJob job(Source source, ActionSequence actions, boolean restore) {
+            return job(source, actions, restore, HudMode.HUD_MODE_F1);
+        }
+
+        CoreJob job(Source source, ActionSequence actions, boolean restore, HudMode hudMode) {
             JobSpec spec = JobSpec.newBuilder()
                 .setJobId("job-" + UUID.randomUUID())
                 .setContext(SceneContext.newBuilder()
@@ -674,6 +698,7 @@ class RuntimeJobExecutorTest {
                     .setFov(70.0))
                 .addSources(source.lease.reference())
                 .setActionSequence(actions)
+                .setHudMode(hudMode)
                 .setRestoreState(RestorePolicy.newBuilder().setOnSuccess(restore).setOnError(restore))
                 .build();
             CoreJob job = new CoreJob(spec, spec.getJobId(), WORKSPACE_ID, "message", null);
