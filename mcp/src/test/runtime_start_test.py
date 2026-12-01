@@ -135,6 +135,22 @@ def desktop_windows(pid):
     return found
 
 
+def wait_for_process_exit(pid):
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    process = kernel.OpenProcess(0x00100000, False, pid)
+    if not process:
+        assert ctypes.get_last_error() == 87
+        return
+    try:
+        assert kernel.WaitForSingleObject(process, 10000) == 0, f'Private supervisor {pid} still running'
+    finally:
+        kernel.CloseHandle(process)
+
+
 def run_private(exe, fixture, root):
     import msvcrt
 
@@ -164,8 +180,9 @@ def run_private(exe, fixture, root):
                                         use_configured_restart_entry=True, private_desktop=True)), encoding='utf-8')
     (config / 'server.json').write_text(json.dumps(dict(restart_executable=str(script))), encoding='utf-8')
     activity = config / 'mcp-activity.lock'
-    def run_action(client, workspace):
-        return client.tool(workspace, 'vibris_run_actions', preset_id='default', actions=[dict(type='inspect_shader')])
+    def run_action(client, workspace, execution='sync'):
+        return client.tool(workspace, 'vibris_run_actions', preset_id='default', execution=execution,
+                           actions=[dict(type='inspect_shader')])
 
     def launch_count():
         log = state / 'launches'
@@ -199,11 +216,27 @@ def run_private(exe, fixture, root):
             assert window.read_text().splitlines()[0] == str(first)
             assert window.read_text().splitlines()[1].startswith('Vibris-')
             assert not desktop_windows(first), 'private game window appeared on the caller desktop'
+            hold = state / 'hold-submit'
+            hold.touch()
+            durable = assert_success(b.receive(run_action(b, workspaces[1], 'async')))['job_id']
+            await_condition((state / 'submit-blocked').exists, 'durable job did not enter the fixture gate')
+            with activity.open('r+b', buffering=0) as exit_lock:
+                try:
+                    msvcrt.locking(exit_lock.fileno(), msvcrt.LK_NBLCK, 1)
+                except OSError:
+                    pass
+                else:
+                    raise AssertionError('The async job did not retain the activity gate')
             a.close()
-            assert_success(b.receive(run_action(b, workspaces[1])))
+            hold.unlink()
+            completed = b.tool(workspaces[1], 'vibris_job', job_id=durable, operation='wait', timeout_ms=5000)
+            assert assert_success(b.receive(completed))['workflow_state'] == 'completed'
             assert launch_count() == 1
             stop.touch()
             await_condition(stopped.exists, 'private fixture did not exit after the caller left')
+            result = b.tool(workspaces[1], 'vibris_job', job_id=durable, operation='result')
+            assert assert_success(b.receive(result))['workflow_state'] == 'completed'
+            assert launch_count() == 1
             stop.unlink()
             assert_success(b.receive(run_action(b, workspaces[1])))
             second = assert_success(b.receive(b.tool(workspaces[1], timeout_ms=1000)))['process_id']
@@ -214,6 +247,9 @@ def run_private(exe, fixture, root):
             if launch_count() > 0:
                 await_condition(lambda: stopped.exists() and len(stopped.read_text().splitlines()) >= launch_count(),
                                 'private fixture did not stop')
+            launch = config / 'mcp-private-launch.json'
+            if launch.exists():
+                wait_for_process_exit(json.loads(launch.read_bytes())['helper'][0])
 
 
 def run(exe, fixture, root):

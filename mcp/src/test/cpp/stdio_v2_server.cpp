@@ -137,6 +137,15 @@ public:
         while (stream->Read(&request)) {
             if (!request.has_protocol_version() || !supported(request.protocol_version())) return unsupported();
             if (!request.has_submit_job()) continue;
+            const auto hold = pending_root_.parent_path() / "hold-submit";
+            if (std::filesystem::exists(hold)) {
+                std::ofstream(pending_root_.parent_path() / "submit-blocked") << "received\n";
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+                while (std::filesystem::exists(hold) && std::chrono::steady_clock::now() < deadline) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                }
+                if (std::filesystem::exists(hold)) return {grpc::StatusCode::DEADLINE_EXCEEDED, "fixture gate"};
+            }
             if (request.submit_job().job().hud_mode() == proto::HUD_MODE_HUD_ONLY) {
                 std::ofstream observed(pending_root_.parent_path() / "hud-only-job.txt");
                 observed << request.submit_job().job().job_id();

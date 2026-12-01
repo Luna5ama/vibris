@@ -787,6 +787,20 @@ bool watch_private_game(const Deployment& deployment, HANDLE job) {
     return false;
 }
 
+bool reap_private_children(HANDLE job) {
+    if (!TerminateJobObject(job, 0)) return false;
+    const auto deadline = std::chrono::steady_clock::now() + 10s;
+    do {
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION active{};
+        if (!QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &active, sizeof(active), nullptr)) {
+            return false;
+        }
+        if (!active.ActiveProcesses) return true;
+        std::this_thread::sleep_for(50ms);
+    } while (std::chrono::steady_clock::now() < deadline);
+    return false;
+}
+
 ToolFailure pending(std::string phase) {
     return {"STARTUP_PENDING", "The dedicated instance is not ready. Call vibris_ensure_runtime again to wait.",
         true, {{"phase", std::move(phase)}}};
@@ -812,7 +826,8 @@ int RuntimeStart::supervise_private_runtime(const fs::path& config) {
                 if (!job.get() || !SetInformationJobObject(job.get(), JobObjectExtendedLimitInformation,
                         &limits, sizeof(limits)) || !launch_profile(deployment, &desktop.path(), job.get()) ||
                     !watch_private_game(deployment, job.get())) return 1;
-                // The verified JVM has exited; closing the job reaps only its own launcher and helpers.
+                // The verified JVM exited. Keep the supervisor alive until its launcher and helpers exit too.
+                if (!reap_private_children(job.get())) return 1;
             }
             if (!fs::remove(restart)) return 0;
         }
