@@ -604,8 +604,13 @@ bool restart_batch_pending(const ProcessObservation& observed, const Deployment&
     if (!Process32FirstW(snapshot.get(), &entry)) throw std::runtime_error("Cannot inspect restart process children.");
     do {
         if (equal_ci(entry.szExeFile, L"conhost.exe")) continue;
-        if (std::ranges::any_of(observed.restart_batches,
-            [&entry](const auto& batch) { return entry.th32ParentProcessID == batch.pid; })) return true;
+        const auto parent = std::ranges::find(observed.restart_batches, entry.th32ParentProcessID,
+            &BatchIdentity::pid);
+        if (parent == observed.restart_batches.end()) continue;
+        // Windows retains the numeric parent PID after a parent exits. An older process
+        // cannot be a child of the interpreter that subsequently reused that PID.
+        const auto child = batch_identity(entry.th32ProcessID);
+        if (!child || child->created >= parent->created) return true;
     } while (Process32NextW(snapshot.get(), &entry));
     if (GetLastError() != ERROR_NO_MORE_FILES) throw std::runtime_error("Cannot enumerate restart process children.");
     return false;
