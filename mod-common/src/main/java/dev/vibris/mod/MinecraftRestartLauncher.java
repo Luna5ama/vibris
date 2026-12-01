@@ -25,6 +25,13 @@ final class MinecraftRestartLauncher {
 		if (!Files.isRegularFile(executable, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(executable)) {
 			throw new IllegalArgumentException("restart_executable is missing or is not an ordinary file");
 		}
+		ManagedRuntime managed = IrisVibrisLifecycle.managedRuntime();
+		if (managed != null) {
+			managed.requestRestart();
+			Minecraft minecraft = Minecraft.getInstance();
+			minecraft.execute(minecraft::stop);
+			return;
+		}
 		try {
 			processBuilder(executable, ProcessHandle.current().pid()).start();
 		} catch (IOException exception) {

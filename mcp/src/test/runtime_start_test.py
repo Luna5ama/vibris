@@ -116,6 +116,106 @@ def creation_time(process):
     return (created.dwHighDateTime << 32) | created.dwLowDateTime
 
 
+def desktop_windows(pid):
+    user = ctypes.WinDLL('user32', use_last_error=True)
+    callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user.EnumWindows.argtypes = [callback_type, wintypes.LPARAM]
+    user.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    found = []
+
+    @callback_type
+    def collect(window, _):
+        owner = wintypes.DWORD()
+        user.GetWindowThreadProcessId(window, ctypes.byref(owner))
+        if owner.value == pid:
+            found.append(window)
+        return True
+
+    assert user.EnumWindows(collect, 0)
+    return found
+
+
+def run_private(exe, fixture, root):
+    import msvcrt
+
+    game = root / 'private fixture game'
+    config = game / 'config' / 'vibris'
+    config.mkdir(parents=True)
+    state = root / 'private fixture state'
+    state.mkdir()
+    (state / 'bind').touch()
+    git_env = {name: value for name, value in os.environ.items() if not name.upper().startswith('GIT_')}
+    workspaces = [root / ('consumer ' + name) for name in ('a', 'b')]
+    for workspace in workspaces:
+        subprocess.run(['git', 'init', '--quiet', workspace], check=True, env=git_env)
+    java = root / 'java.exe'
+    shutil.copyfile(fixture, java)
+    with socket.socket() as port_reservation:
+        port_reservation.bind(('127.0.0.1', 0))
+        port = port_reservation.getsockname()[1]
+    address = f'127.0.0.1:{port}'
+    script = root / 'private fixture launcher.bat'
+    script.write_text(
+        f'@echo off\n"%~dp0java.exe" --port {port} --work-root "%~dp0{state.name}" --gameDir "%~dp0{game.name}"\npause\n',
+        encoding='ascii',
+    )
+    manifest = root / 'private.json'
+    manifest.write_text(json.dumps(dict(game_directory=str(game), legacy_restart_entry=str(script),
+                                        use_configured_restart_entry=True, private_desktop=True)), encoding='utf-8')
+    (config / 'server.json').write_text(json.dumps(dict(restart_executable=str(script))), encoding='utf-8')
+    activity = config / 'mcp-activity.lock'
+    def run_action(client, workspace):
+        return client.tool(workspace, 'vibris_run_actions', preset_id='default', actions=[dict(type='inspect_shader')])
+
+    def launch_count():
+        log = state / 'launches'
+        return len(log.read_text().splitlines()) if log.exists() else 0
+
+    window = state / 'private-window.txt'
+    stopped = state / 'stopped'
+    stop = state / 'exit'
+    with contextlib.ExitStack() as stack:
+        a, b = (Mcp(exe, address, manifest) for _ in workspaces)
+        stack.callback(a.close)
+        stack.callback(b.close)
+        try:
+            for client, workspace in zip((a, b), workspaces):
+                assert_error(client.receive(client.tool(workspace, 'vibris_get_status')), 'SERVER_OFFLINE')
+            discovery = a.send('tools/list')
+            assert a.receive(discovery)['result']['tools']
+            assert launch_count() == 0 and not activity.exists()
+            activity.touch()
+            with activity.open('r+b', buffering=0) as exit_lock:
+                msvcrt.locking(exit_lock.fileno(), msvcrt.LK_NBLCK, 1)
+                requests = [run_action(client, workspace) for client, workspace in zip((a, b), workspaces)]
+                for client in a, b:
+                    assert client.frames.empty()
+                assert launch_count() == 0
+                msvcrt.locking(exit_lock.fileno(), msvcrt.LK_UNLCK, 1)
+            for client, request in zip((a, b), requests):
+                assert_success(client.receive(request))
+            assert launch_count() == 1
+            first = assert_success(b.receive(b.tool(workspaces[1], timeout_ms=1000)))['process_id']
+            assert window.read_text().splitlines()[0] == str(first)
+            assert window.read_text().splitlines()[1].startswith('Vibris-')
+            assert not desktop_windows(first), 'private game window appeared on the caller desktop'
+            a.close()
+            assert_success(b.receive(run_action(b, workspaces[1])))
+            assert launch_count() == 1
+            stop.touch()
+            await_condition(stopped.exists, 'private fixture did not exit after the caller left')
+            stop.unlink()
+            assert_success(b.receive(run_action(b, workspaces[1])))
+            second = assert_success(b.receive(b.tool(workspaces[1], timeout_ms=1000)))['process_id']
+            assert second != first and launch_count() == 2
+            print(f'Private desktop automatic work reused PID {first}, and relaunched as {second}.')
+        finally:
+            stop.touch()
+            if launch_count() > 0:
+                await_condition(lambda: stopped.exists() and len(stopped.read_text().splitlines()) >= launch_count(),
+                                'private fixture did not stop')
+
+
 def run(exe, fixture, root):
     workspace_a = root / "worktree A"
     workspace_b = root / "worktree B"
@@ -362,4 +462,5 @@ def run(exe, fixture, root):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="vibris-start-") as directory:
-        run(Path(sys.argv[1]), Path(sys.argv[2]), Path(directory))
+        exercise = run_private if '--private' in sys.argv[3:] else run
+        exercise(Path(sys.argv[1]), Path(sys.argv[2]), Path(directory))

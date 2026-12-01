@@ -9,6 +9,7 @@
 #include "mcp_backend.hpp"
 #include "state_error.hpp"
 #include "tool_registry.hpp"
+#include "runtime_start.hpp"
 
 namespace {
 
@@ -51,6 +52,9 @@ std::string bounded(std::string value) {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 3 && std::string_view(argv[1]) == "--supervise-private-runtime") {
+            return vibris::mcp::RuntimeStart::supervise_private_runtime(std::filesystem::path(argv[2]));
+        }
         auto options = parse_options(argc, argv);
         vibris::mcp::McpBackend backend(std::move(options.server_address), std::move(options.startup_config));
         const vibris::mcp::ToolRegistry tools(

@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <windows.h>
 
 namespace {
 
@@ -198,6 +199,16 @@ private:
 int main(const int argc, char** argv) {
     try {
         const auto options = parse_options(argc, argv);
+        HWND window = nullptr;
+        if (options.startup_fixture && GetEnvironmentVariableW(L"VIBRIS_MANAGED_INSTANCE", nullptr, 0)) {
+            wchar_t desktop[128]{};
+            if (!GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()), UOI_NAME, desktop, sizeof(desktop), nullptr))
+                throw std::runtime_error("Cannot read the fixture's desktop");
+            window = CreateWindowExW(0, L"STATIC", L"Vibris private desktop fixture", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                0, 0, 300, 100, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+            if (!window) throw std::runtime_error("Cannot open the fixture window");
+            std::wofstream(options.work_root / "private-window.txt") << GetCurrentProcessId() << L'\n' << desktop << L'\n';
+        }
         if (options.startup_fixture) {
             std::ofstream(options.work_root / "launches", std::ios::app) << "started\n";
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
@@ -216,11 +227,12 @@ int main(const int argc, char** argv) {
             while (!std::filesystem::exists(options.work_root / "exit")) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(25));
             }
-            server->Shutdown();
+            server->Shutdown(std::chrono::system_clock::now() + std::chrono::seconds(1));
             std::ofstream(options.work_root / "stopped", std::ios::app) << "stopped\n";
         } else {
             server->Wait();
         }
+        if (window) DestroyWindow(window);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

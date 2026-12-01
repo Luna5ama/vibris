@@ -402,6 +402,7 @@ Json build_definitions() {
     Json definitions = Json::array({
         definition("vibris_get_status",
                    "Read agent-actionable admission, queue and job status for the explicit Git worktree. "
+                   "This query neither starts a managed runtime nor extends its idle lifetime. "
                    "When operational=true, submit immediately if can_accept_job=true; otherwise use one "
                    "wait_until=can_accept_job call; never wait for a global idle lease. "
                    "Internal shader compilation, runtime phases, foreign leases "
@@ -418,6 +419,8 @@ Json build_definitions() {
                    }), false), true),
         definition("vibris_ensure_runtime",
                    "Ensure the deployment's dedicated local Minecraft instance is online. "
+                   "Ordinary work requests already start the configured runtime directly. This compatibility tool "
+                   "can start it explicitly and does not extend an online managed runtime's idle lifetime. "
                    "Reuses the verified instance if online, waits during startup or planned restart, "
                    "and requests a cold start only when the instance is stopped. "
                    "After success use vibris_get_status for this worktree's job admission. "
@@ -461,6 +464,7 @@ Json build_definitions() {
                        {"query", nsight_query_schema()},
                    }, {"artifact_path", "query"}), false), true),
         definition("vibris_run_recipe",
+                   "Submit directly. A configured MCP starts or reuses the dedicated runtime for rendering recipes. "
                    "ADMISSION RULE: never wait for a global idle lease; when can_accept_job is "
                    "true, submit now and let Core queue the job by workspace round-robin. Run a standard shader "
                    "workflow for the explicit Git worktree and scene preset. "
@@ -478,6 +482,7 @@ Json build_definitions() {
                    "retained safe snapshot after a transactional restore failure.",
                    recipe_schema(), false),
         definition("vibris_run_actions",
+                   "Submit directly. A configured MCP starts or reuses the dedicated runtime before submitting the job. "
                    "ADMISSION RULE: never wait for a global idle lease; when can_accept_job is "
                    "true, submit now and let Core queue the job by workspace round-robin. Run one ordered shader "
                    "action sequence synchronously or as a durable async job for the explicit Git worktree and scene "
@@ -500,6 +505,7 @@ Json build_definitions() {
                                          {"actions", {{"type", "array"}, {"items", action_schema()}, {"maxItems", 64}}}},
                                         {"actions"}), true), false),
         definition("vibris_run_matrix",
+                   "Submit directly. A configured MCP starts or reuses the dedicated runtime before submitting the matrix. "
                    "ADMISSION RULE: never wait for a global idle lease; when can_accept_job is "
                    "true, submit now and let Core queue the job by workspace round-robin. Run the action template "
                    "synchronously or as a durable async job for every selected source/config combination in the "
@@ -554,6 +560,7 @@ Json build_definitions() {
             "relMSE is squared difference divided by baseline energy. No thresholds means not_evaluated.",
             compare_schema(), true),
         definition("vibris_preview_presets", "Render and cache scene thumbnails for the explicit Git worktree by preset SHA, tile width and Vibris version. "
+            "A configured MCP starts or reuses the dedicated runtime for this rendering request. "
             "Uses a frozen workspace source and default settings; leaves the runtime at the final preview scene. Returns 6x4 contact sheets. "
             "Async execution uses the durable job workflow; wait once with vibris_job.",
             scoped(closed_object({{"preset_ids", string_array(512)}, {"tags", string_array(64)},

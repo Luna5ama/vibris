@@ -119,8 +119,26 @@ class VibrisCoreEngine internal constructor(
     @Synchronized
     fun canAcceptJob(): Boolean = projectionLocked().canAcceptJob
 
+    private var managedExitStarted = false
+    private var managedJobGeneration = 0L
+
     @Synchronized
-    internal fun requestRestart(workspaceId: String, reason: String): RestartRequestResult {
+    internal fun managedIdleGeneration(): Long? = managedJobGeneration.takeIf {
+        !closed && !managedExitStarted && restartStatus == null && liveJobs.isEmpty() &&
+            terminalDeliveriesInFlight == 0 && scheduler.snapshot().active == null && !executor.hasPendingCleanup()
+    }
+
+    @Synchronized
+    internal fun beginManagedExit(generation: Long): Boolean {
+        if (managedIdleGeneration() != generation) return false
+        managedExitStarted = true
+        stateChangedLocked("managed-idle-exit")
+        return true
+    }
+
+    @Synchronized
+    internal fun requestRestart(workspaceId: String, reason: String): RestartRequestResult? {
+        if (managedExitStarted || closed) return null
         val existing = restartStatus
         if (existing != null) return RestartRequestResult(restartSnapshotLocked(existing), true)
         val scheduled = RestartStatus.newBuilder()
@@ -326,7 +344,7 @@ class VibrisCoreEngine internal constructor(
                 )
                 return
             }
-            if (closed || !activator.ready() && !recovery) {
+            if (closed || managedExitStarted || !activator.ready() && !recovery) {
                 failImmediate(session, message, ErrorCode.ERROR_CODE_SERVER_NOT_AVAILABLE, "Vibris is not ready.")
                 return
             }
@@ -370,6 +388,7 @@ class VibrisCoreEngine internal constructor(
                 return
             }
             sources.accept(leases)
+            managedJobGeneration++
             session.send(ProtocolMessages.accepted(job, scheduled.position))
             job.initialize(leases)
             stateChangedLocked("job-queued", submission.jobId)
@@ -738,7 +757,7 @@ class VibrisCoreEngine internal constructor(
     private fun projectionLocked(schedulerSnapshot: FairJobScheduler.Snapshot = scheduler.snapshot()): Projection {
         val recoveryPending = executor.hasPendingRecovery()
         val recoveryFailed = executor.hasFailedRecovery()
-        val coreOnline = !closed && (activator.ready() || recoveryPending)
+        val coreOnline = !closed && !managedExitStarted && (activator.ready() || recoveryPending)
         val active = schedulerSnapshot.active
         val hasWork = active != null || schedulerSnapshot.queued.isNotEmpty() || recoveryPending
         val phase = when {

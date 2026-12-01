@@ -6,6 +6,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <iphlpapi.h>
+#include <objbase.h>
 #include <shellapi.h>
 #include <tlhelp32.h>
 #include <wbemidl.h>
@@ -70,6 +71,7 @@ struct Deployment {
     fs::path legacy_restart;
     std::vector<std::wstring> launcher_arguments;
     bool use_configured_restart_entry = false;
+    bool private_desktop = false;
     std::vector<BatchIdentity> verified_legacy_batches;
     std::uint64_t resolved_legacy_receipt = 0;
 };
@@ -130,7 +132,7 @@ Deployment load_deployment(const fs::path& path) {
         const auto& key = field.key();
         if (key != "game_directory" && key != "launcher_executable" && key != "launcher_arguments" &&
             key != "observed_launcher" && key != "legacy_restart_entry" &&
-            key != "use_configured_restart_entry" && key != "verified_legacy_startup") {
+            key != "use_configured_restart_entry" && key != "verified_legacy_startup" && key != "private_desktop") {
             throw std::invalid_argument("Unexpected startup configuration field.");
         }
     }
@@ -161,6 +163,7 @@ Deployment load_deployment(const fs::path& path) {
         deployment.legacy_restart = path_field(json, "legacy_restart_entry").lexically_normal();
     }
     deployment.use_configured_restart_entry = json.value("use_configured_restart_entry", false);
+    deployment.private_desktop = json.value("private_desktop", false);
     if (deployment.use_configured_restart_entry) {
         if (!deployment.launcher.empty() || json.contains("launcher_arguments")) {
             throw std::invalid_argument("Choose either the configured restart entry or a native launcher.");
@@ -183,6 +186,9 @@ Deployment load_deployment(const fs::path& path) {
     if (!fs::is_directory(deployment.game / "config" / "vibris")) {
         throw std::invalid_argument("The dedicated game directory is missing config/vibris.");
     }
+    if (deployment.private_desktop && deployment.launcher.empty()) {
+        throw std::invalid_argument("Private desktop needs a trusted launcher entry.");
+    }
     return deployment;
 }
 
@@ -195,6 +201,47 @@ public:
     [[nodiscard]] HANDLE get() const { return value_; }
 private:
     HANDLE value_;
+};
+
+class ActivityLease final {
+public:
+    explicit ActivityLease(const fs::path& game)
+        : file_(CreateFileW((game / "config/vibris/mcp-activity.lock").c_str(),
+              GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr)) {
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (file_.get() == INVALID_HANDLE_VALUE || GetFileType(file_.get()) != FILE_TYPE_DISK ||
+            !GetFileInformationByHandle(file_.get(), &info) ||
+            info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) {
+            throw std::runtime_error("The MCP activity file must be an ordinary file.");
+        }
+    }
+
+    bool try_lock() {
+        if (LockFileEx(file_.get(), LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &range_)) {
+            locked_ = true;
+            touch();
+            return true;
+        }
+        if (GetLastError() == ERROR_LOCK_VIOLATION) return false;
+        throw std::runtime_error("Cannot reserve the dedicated game's activity gate.");
+    }
+
+    ~ActivityLease() {
+        if (!locked_) return;
+        touch();
+        UnlockFileEx(file_.get(), 0, 1, 0, &range_);
+    }
+
+private:
+    void touch() const noexcept {
+        FILETIME now{};
+        GetSystemTimePreciseAsFileTime(&now);
+        SetFileTime(file_.get(), nullptr, nullptr, &now);
+    }
+    Handle file_;
+    OVERLAPPED range_{};
+    bool locked_ = false;
 };
 
 std::optional<std::uint64_t> process_creation_time(HANDLE process) {
@@ -576,7 +623,7 @@ bool resolved_legacy_receipt(std::uint64_t receipt, const Deployment& deployment
     });
 }
 
-bool launch_profile(const Deployment& deployment) {
+bool launch_profile(const Deployment& deployment, std::wstring* desktop = nullptr, HANDLE job = nullptr) {
     auto application = deployment.launcher;
     std::wstring command;
     DWORD flags = 0;
@@ -599,12 +646,145 @@ bool launch_profile(const Deployment& deployment) {
     }
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
+    if (desktop) startup.lpDesktop = desktop->data();
+    if (job) flags |= CREATE_SUSPENDED | CREATE_NO_WINDOW;
     PROCESS_INFORMATION child{};
     if (!CreateProcessW(application.c_str(), command.data(), nullptr, nullptr, FALSE, flags,
             nullptr, deployment.launcher.parent_path().c_str(), &startup, &child)) return false;
     const Handle process(child.hProcess);
     const Handle thread(child.hThread);
+    if (job && (!AssignProcessToJobObject(job, process.get()) || ResumeThread(thread.get()) == DWORD(-1))) {
+        const auto error = GetLastError();
+        TerminateProcess(process.get(), error);
+        SetLastError(error);
+        return false;
+    }
     return true;
+}
+
+struct PrivateLaunch {
+    BatchIdentity helper;
+    std::uint64_t receipt;
+    std::string instance;
+};
+
+fs::path private_launch_path(const Deployment& deployment) {
+    return deployment.game / "config/vibris/mcp-private-launch.json";
+}
+
+std::optional<PrivateLaunch> last_private_launch(const Deployment& deployment) {
+    const auto path = private_launch_path(deployment);
+    if (!fs::exists(path)) return std::nullopt;
+    if (!fs::is_regular_file(fs::symlink_status(path)) || fs::file_size(path) > 1024) {
+        throw std::runtime_error("Invalid private desktop startup receipt.");
+    }
+    std::ifstream input(path, std::ios::binary);
+    const auto json = Json::parse(input);
+    const auto nonce = json.at("instance").get<std::string>();
+    if (nonce.size() != 36 || nonce.find_first_not_of("0123456789ABCDEFabcdef-") != std::string::npos) {
+        throw std::runtime_error("Invalid private desktop instance identity.");
+    }
+    return PrivateLaunch{batch_identities(Json::array({json.at("helper")})).front(),
+        json.at("receipt").get<std::uint64_t>(), nonce};
+}
+
+bool start_private_supervisor(const Deployment& deployment, const fs::path& config, std::uint64_t receipt) {
+    GUID guid{};
+    std::array<wchar_t, 39> guid_string{};
+    if (FAILED(CoCreateGuid(&guid)) || StringFromGUID2(guid, guid_string.data(), int(guid_string.size())) != 39) {
+        SetLastError(ERROR_CANNOT_MAKE);
+        return false;
+    }
+    const std::wstring instance(guid_string.data() + 1, 36);
+    std::wstring self(32'768, L'\0');
+    const auto size = GetModuleFileNameW(nullptr, self.data(), static_cast<DWORD>(self.size()));
+    if (!size || size >= self.size()) return false;
+    self.resize(size);
+    auto command = quote_git_argument(self) + L" --supervise-private-runtime " + quote_git_argument(config.native());
+    BOOL running_in_job = FALSE;
+    if (!IsProcessInJob(GetCurrentProcess(), nullptr, &running_in_job)) return false;
+    DWORD flags = CREATE_NO_WINDOW | CREATE_SUSPENDED;
+    if (running_in_job) flags |= CREATE_BREAKAWAY_FROM_JOB;
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION child{};
+    if (!CreateProcessW(self.c_str(), command.data(), nullptr, nullptr, FALSE, flags,
+            nullptr, config.parent_path().c_str(), &startup, &child)) return false;
+    const Handle process(child.hProcess);
+    const Handle thread(child.hThread);
+    try {
+        const auto created = process_creation_time(process.get());
+        if (!created) throw std::runtime_error("Cannot verify the private desktop supervisor's process identity.");
+        const auto path = private_launch_path(deployment);
+        auto temp = path;
+        temp += L".tmp";
+        std::ofstream output(temp, std::ios::binary | std::ios::trunc);
+        output << Json{{"helper", Json::array({child.dwProcessId, *created})}, {"receipt", receipt},
+            {"instance", path_utf8(fs::path(instance))}};
+        output.close();
+        if (!output || !MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            throw std::runtime_error("Cannot persist the private desktop startup receipt.");
+        }
+        if (ResumeThread(thread.get()) == DWORD(-1)) {
+            throw std::runtime_error("Cannot resume the private desktop supervisor.");
+        }
+    } catch (...) {
+        TerminateProcess(process.get(), ERROR_PROCESS_ABORTED);
+        SetLastError(ERROR_PROCESS_ABORTED);
+        return false;
+    }
+    return true;
+}
+
+class PrivateDesktop final {
+public:
+    explicit PrivateDesktop(std::wstring name) : path_(L"WinSta0\\" + name) {
+        std::array<wchar_t, 128> station{};
+        if (!GetUserObjectInformationW(GetProcessWindowStation(), UOI_NAME, station.data(), sizeof(station), nullptr) ||
+            _wcsicmp(station.data(), L"WinSta0") != 0) {
+            throw std::runtime_error("Private Minecraft requires the interactive Windows station.");
+        }
+        // CreateDesktop associates the calling thread with the new desktop. Use a short-lived thread
+        // so the desktop handle can be closed after the last supervised child exits.
+        std::thread creator([this, &name] {
+            handle_ = CreateDesktopW(name.c_str(), nullptr, nullptr, 0,
+                DESKTOP_CREATEWINDOW | DESKTOP_READOBJECTS | DESKTOP_ENUMERATE, nullptr);
+        });
+        creator.join();
+        if (!handle_) throw std::runtime_error("Cannot create the private Vibris desktop.");
+    }
+
+    ~PrivateDesktop() { CloseDesktop(handle_); }
+    PrivateDesktop(const PrivateDesktop&) = delete;
+    PrivateDesktop& operator=(const PrivateDesktop&) = delete;
+    std::wstring& path() { return path_; }
+
+private:
+    std::wstring path_;
+    HDESK handle_ = nullptr;
+};
+
+bool watch_private_game(const Deployment& deployment, HANDLE job) {
+    const auto deadline = std::chrono::steady_clock::now() + pending_timeout;
+    do {
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION active{};
+        if (!QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &active, sizeof(active), nullptr) ||
+            !active.ActiveProcesses) return false;
+        try {
+            const auto observed = inspect_processes(deployment);
+            for (const auto pid : observed.target_java) {
+                const Handle java(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid));
+                BOOL owned = FALSE;
+                if (java.get() && IsProcessInJob(java.get(), job, &owned) && owned) {
+                    return WaitForSingleObject(java.get(), INFINITE) == WAIT_OBJECT_0;
+                }
+            }
+        } catch (const std::runtime_error&) {
+            // WMI may be momentarily unavailable during startup. The job remains owned.
+        }
+        std::this_thread::sleep_for(500ms);
+    } while (std::chrono::steady_clock::now() < deadline);
+    return false;
 }
 
 ToolFailure pending(std::string phase) {
@@ -614,6 +794,33 @@ ToolFailure pending(std::string phase) {
 
 } // namespace
 
+int RuntimeStart::supervise_private_runtime(const fs::path& config) {
+    try {
+        const auto deployment = load_deployment(config);
+        const auto record = last_private_launch(deployment);
+        if (!deployment.private_desktop || !record || batch_identity(GetCurrentProcessId()) != record->helper) return 1;
+        const std::wstring instance(record->instance.begin(), record->instance.end());
+        PrivateDesktop desktop(L"Vibris-" + instance);
+        if (!SetEnvironmentVariableW(L"VIBRIS_MANAGED_INSTANCE", instance.c_str()) ||
+            !SetEnvironmentVariableW(L"VIBRIS_MANAGED_GAME_DIRECTORY", deployment.game.c_str())) return 1;
+        const auto restart = deployment.game / "config/vibris" / (L"mcp-restart-" + instance);
+        for (;;) {
+            {
+                const Handle job(CreateJobObjectW(nullptr, nullptr));
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+                limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                if (!job.get() || !SetInformationJobObject(job.get(), JobObjectExtendedLimitInformation,
+                        &limits, sizeof(limits)) || !launch_profile(deployment, &desktop.path(), job.get()) ||
+                    !watch_private_game(deployment, job.get())) return 1;
+                // The verified JVM has exited; closing the job reaps only its own launcher and helpers.
+            }
+            if (!fs::remove(restart)) return 0;
+        }
+    } catch (const std::exception&) {
+        return 1;
+    }
+}
+
 RuntimeStart::RuntimeStart(std::string address, fs::path deployment)
     : address_(std::move(address)), deployment_(std::move(deployment)) {
     if (!deployment_.empty() && loopback_port(address_)) {
@@ -622,6 +829,33 @@ RuntimeStart::RuntimeStart(std::string address, fs::path deployment)
         args.SetInt(GRPC_ARG_MAX_RECONNECT_BACKOFF_MS, 1000);
         channel_ = grpc::CreateCustomChannel(address_, grpc::InsecureChannelCredentials(), args);
     }
+}
+
+ToolOutcome RuntimeStart::prepare_work(RuntimeWorkLease& lease, bool needs_runtime) const {
+    if (deployment_.empty()) return Json::object(); // Existing online-only deployments remain usable.
+    try {
+        const auto deployment = load_deployment(deployment_);
+        if (deployment.private_desktop) {
+            auto activity = std::make_shared<ActivityLease>(deployment.game);
+            const auto deadline = std::chrono::steady_clock::now() + 30s;
+            while (!activity->try_lock()) {
+                if (interrupted_.load() || std::chrono::steady_clock::now() >= deadline) {
+                    return ToolFailure{"STARTUP_PENDING", "The managed game is saving and quitting. Retry the same work request.",
+                        true, {{"phase", "managed_idle_exit"}}};
+                }
+                std::this_thread::sleep_for(100ms);
+            }
+            lease = std::move(activity);
+        }
+    } catch (const std::exception&) {
+        return ToolFailure{"STARTUP_NOT_CONFIGURED", "Check the startup deployment and the dedicated game activity file.", false};
+    }
+    if (!needs_runtime) return Json::object();
+    auto outcome = ensure_online({{"timeout_ms", 180'000}});
+    if (auto* failure = std::get_if<ToolFailure>(&outcome); failure && failure->code == "STARTUP_PENDING") {
+        failure->message = "The dedicated game is still starting. Retry the same work request; no job was submitted.";
+    }
+    return outcome;
 }
 
 ToolOutcome RuntimeStart::ensure_online(const Json& arguments) const {
@@ -654,6 +888,8 @@ ToolOutcome RuntimeStart::ensure_online(const Json& arguments) const {
                 phase = "checking";
             } else {
                 const auto receipt = guard.receipt();
+                const auto managed = deployment.private_desktop ? last_private_launch(deployment) : std::nullopt;
+                const bool supervisor_active = managed && batch_identity(managed->helper.pid) == managed->helper;
                 const auto before = listener(*port);
                 // Retain the process identity across inspection and the Core handshake.
                 const Handle game(before ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
@@ -704,6 +940,8 @@ ToolOutcome RuntimeStart::ensure_online(const Json& arguments) const {
                         return ToolFailure{"STARTUP_HANDSHAKE_FAILED",
                             "The dedicated game did not accept the MCP status protocol.", false};
                     }
+                } else if (supervisor_active) {
+                    phase = "managed_launch_or_exit";
                 } else if (observed.planned_restart || restart_batch_pending(observed, deployment)) {
                     if (!receipt) guard.set_receipt(unix_seconds());
                     phase = observed.planned_restart ? "planned_restart" : "waiting_for_launcher";
@@ -712,6 +950,10 @@ ToolOutcome RuntimeStart::ensure_online(const Json& arguments) const {
                 } else if (observed.ambiguous) {
                     return ToolFailure{"STARTUP_IDENTITY_UNKNOWN",
                         "A running process could not be ruled out as the dedicated instance or its restart helper.", true};
+                } else if (receipt && managed && receipt == managed->receipt) {
+                    // The exact private supervisor ended and no matching JVM or launcher remains.
+                    guard.set_receipt(0);
+                    return ToolFailure{"STARTUP_LAUNCH_FAILED", "The private desktop launcher exited before Core was ready.", true};
                 } else if (resolved_legacy_receipt(receipt, deployment, observed)) {
                     // The deployment owner reconciled this exact old receipt against a later verified boot.
                     // Clear it under the same guard as online admission, then repeat live checks before launch.
@@ -730,8 +972,11 @@ ToolOutcome RuntimeStart::ensure_online(const Json& arguments) const {
                         "or start that profile normally and call this tool to verify the connection.", false};
                 } else {
                     if (interrupted_.load()) break;
-                    guard.set_receipt(unix_seconds());
-                    if (!launch_profile(deployment)) {
+                    const auto submitted = unix_seconds();
+                    guard.set_receipt(submitted);
+                    const auto spawned = deployment.private_desktop
+                        ? start_private_supervisor(deployment, deployment_, submitted) : launch_profile(deployment);
+                    if (!spawned) {
                         const auto launch_error = GetLastError();
                         guard.set_receipt(0);
                         return ToolFailure{"STARTUP_LAUNCH_FAILED", "Windows could not open the deployed launcher.", true,

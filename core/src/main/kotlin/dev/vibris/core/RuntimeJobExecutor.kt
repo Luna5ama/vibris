@@ -992,6 +992,8 @@ internal class RuntimeJobExecutor @JvmOverloads constructor(
     @Synchronized
     fun hasPendingRecovery(): Boolean = pendingRecovery != null
 
+    fun hasPendingCleanup(): Boolean = pendingRecovery?.cleanupBarrier?.toCompletableFuture()?.isDone == false
+
     @Synchronized
     fun hasFailedRecovery(): Boolean = pendingRecovery?.attemptCount?.let { it > 0 } == true
 

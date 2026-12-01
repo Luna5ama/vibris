@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
+#include <memory>
 #include <optional>
 #include <stop_token>
 #include <string>
@@ -27,6 +28,7 @@ struct DurableJobStepExecution final {
 };
 
 using DurableJobStepExecutor = std::function<ToolOutcome(DurableJobStepExecution)>;
+using DurableResumeAdmission = std::function<ToolOutcome(std::shared_ptr<void>&, bool needs_runtime)>;
 
 class DurableJobWorkflow final {
 public:
@@ -42,8 +44,9 @@ public:
     [[nodiscard]] ToolOutcome start(
         std::string_view tool_name,
         const Json& arguments,
-        const JobContext& config);
-    [[nodiscard]] ToolOutcome control(const Json& arguments);
+        const JobContext& config,
+        std::shared_ptr<void> lifetime = {});
+    [[nodiscard]] ToolOutcome control(const Json& arguments, const DurableResumeAdmission& admit_resume = {});
     [[nodiscard]] Json active_status() const;
     [[nodiscard]] bool running() const;
     // Stops client observers only; accepted GPU work retains its existing lifecycle.
@@ -72,7 +75,7 @@ private:
     [[nodiscard]] bool finalization_resume_safe(const Record& record) const;
     [[nodiscard]] Json snapshot(const Record& record, std::uint64_t event_cursor, bool include_result) const;
     [[nodiscard]] Json final_result(const Record& record) const;
-    [[nodiscard]] ToolOutcome begin(std::string job_id, bool asynchronous);
+    [[nodiscard]] ToolOutcome begin(std::string job_id, bool asynchronous, std::shared_ptr<void> lifetime);
     void execute(std::string job_id, std::stop_token stop) noexcept;
     void finish_active(std::string_view job_id) noexcept;
     void reap_finished();

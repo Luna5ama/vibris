@@ -1028,7 +1028,7 @@ Json DurableJobWorkflow::snapshot(
 }
 
 ToolOutcome DurableJobWorkflow::start(
-	std::string_view tool_name, const Json& arguments, const JobContext& config) {
+	std::string_view tool_name, const Json& arguments, const JobContext& config, std::shared_ptr<void> lifetime) {
 	reap_finished();
 	{
 		std::scoped_lock lock(worker_mutex_);
@@ -1050,7 +1050,7 @@ ToolOutcome DurableJobWorkflow::start(
 		}
 		save_state(record.state);
 	}
-	return begin(job_id, arguments.value("execution", std::string("sync")) == "async");
+	return begin(job_id, arguments.value("execution", std::string("sync")) == "async", std::move(lifetime));
 }
 
 void DurableJobWorkflow::interrupt_waits() {
@@ -1058,7 +1058,7 @@ void DurableJobWorkflow::interrupt_waits() {
 	state_changed_.notify_all();
 }
 
-ToolOutcome DurableJobWorkflow::control(const Json& arguments) {
+ToolOutcome DurableJobWorkflow::control(const Json& arguments, const DurableResumeAdmission& admit_resume) {
 	reap_finished();
 	const auto operation = arguments.at("operation").get<std::string>();
 	const auto job_id = arguments.at("job_id").get<std::string>();
@@ -1148,6 +1148,7 @@ ToolOutcome DurableJobWorkflow::control(const Json& arguments) {
 		return snapshot(record, cursor, false);
 	}
 	if (operation != "resume") invalid_job();
+	std::shared_ptr<void> lifetime;
 	{
 		std::scoped_lock lock(worker_mutex_);
 		if (worker_running_) return ToolFailure{"DURABLE_WORKFLOW_BUSY",
@@ -1177,6 +1178,10 @@ ToolOutcome DurableJobWorkflow::control(const Json& arguments) {
 				"The durable job has no safe retry or accepted request to resume.", false,
 				{{"job_id", job_id}, {"workflow_state", state}}};
 		}
+		if (admit_resume) {
+			auto admission = admit_resume(lifetime, !finalization_resume_safe(record));
+			if (std::holds_alternative<ToolFailure>(admission)) return admission;
+		}
 		record.state["workflow_state"] = "queued";
 		record.state["stage"] = "queued";
 		record.state["cancel_requested"] = false;
@@ -1187,7 +1192,7 @@ ToolOutcome DurableJobWorkflow::control(const Json& arguments) {
 		append_event(record.state, "resumed", "queued", record.state.at("current_step"));
 		save_state(record.state);
 	}
-	return begin(job_id, true);
+	return begin(job_id, true, std::move(lifetime));
 }
 
 Json DurableJobWorkflow::active_status() const {
@@ -1207,7 +1212,7 @@ bool DurableJobWorkflow::running() const {
 	return worker_running_;
 }
 
-ToolOutcome DurableJobWorkflow::begin(std::string job_id, const bool asynchronous) {
+ToolOutcome DurableJobWorkflow::begin(std::string job_id, const bool asynchronous, std::shared_ptr<void> lifetime) {
 	{
 		std::scoped_lock lock(worker_mutex_);
 		if (worker_running_) return ToolFailure{"DURABLE_WORKFLOW_BUSY",
@@ -1218,7 +1223,10 @@ ToolOutcome DurableJobWorkflow::begin(std::string job_id, const bool asynchronou
 		active_job_id_ = job_id;
 	}
 	if (asynchronous) {
-		worker_ = std::jthread([this, job_id](const std::stop_token stop) { execute(job_id, stop); });
+		worker_ = std::jthread([this, job_id, lifetime = std::move(lifetime)](const std::stop_token stop) mutable {
+			execute(job_id, stop);
+			lifetime.reset();
+		});
 		return snapshot(load(job_id), 0, false);
 	}
 	execute(job_id, {});

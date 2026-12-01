@@ -94,6 +94,10 @@ class VibrisControlService internal constructor(
 
     fun probe(): CoreProbe = engine.probe()
 
+    internal fun managedIdleGeneration(): Long? = engine.managedIdleGeneration()
+
+    internal fun beginManagedExit(generation: Long): Boolean = engine.beginManagedExit(generation)
+
     override fun getServerInfo(
         request: GetServerInfoRequest,
         observer: StreamObserver<GetServerInfoResponse>,
@@ -319,6 +323,10 @@ class VibrisControlService internal constructor(
             request.workspaceId,
             request.reason.ifBlank { "Minecraft restart requested through Vibris MCP." },
         )
+        if (result == null) {
+            observer.onError(Status.UNAVAILABLE.withDescription("The managed runtime is already exiting.").asRuntimeException())
+            return
+        }
         observer.onNext(
             RequestRestartResponse.newBuilder()
                 .setProtocolVersion(ProtocolMessages.V2)

@@ -4,6 +4,7 @@ import dev.luna5ama.vibris.capture.GlReadbackQueue;
 import dev.vibris.core.RenderedFrameClock;
 import dev.vibris.core.ThreadBoundVibrisRuntimeAdapter;
 import dev.vibris.core.VibrisBootstrap;
+import net.minecraft.client.Minecraft;
 
 import java.nio.file.Path;
 import java.util.concurrent.TimeUnit;
@@ -18,6 +19,7 @@ public final class IrisVibrisLifecycle {
 	private static final ThreadLocal<Boolean> IDLE_LIMIT_SELECTED = ThreadLocal.withInitial(() -> false);
 	private static RenderedFrameClock frames;
 	private static VibrisBootstrap bootstrap;
+	private static ManagedRuntime managedRuntime;
 	private static WindowsGpuScheduling.Binding gpuScheduling;
 	private static volatile ThreadBoundVibrisRuntimeAdapter runtimeAdapter;
 	private static volatile Thread idleWaitThread;
@@ -46,6 +48,7 @@ public final class IrisVibrisLifecycle {
 			WindowsGpuScheduling.Binding priority = null;
 			try {
 				Path gameDirectory = VibrisPlatform.getInstance().gameDirectory().toAbsolutePath().normalize();
+				managedRuntime = ManagedRuntime.detect(gameDirectory);
 				MinecraftVibrisRuntimeHost candidateHost = new MinecraftVibrisRuntimeHost(gameDirectory);
 				adapter = new ThreadBoundVibrisRuntimeAdapter(
 					candidateHost, candidateFrames,
@@ -111,7 +114,13 @@ public final class IrisVibrisLifecycle {
 		READBACKS.poll();
 		if (renderedWorldFrame) renderedFrame();
 		IrisVibrisAutomation.clientFrameTail();
+		VibrisBootstrap current = bootstrap;
+		if (managedRuntime != null && current != null) {
+			managedRuntime.tick(current, Minecraft.getInstance(), System.nanoTime());
+		}
 	}
+
+	static ManagedRuntime managedRuntime() { return managedRuntime; }
 
 	public static long currentFrame() {
 		RenderedFrameClock current = frames;

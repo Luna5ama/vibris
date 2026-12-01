@@ -50,6 +50,22 @@ paths resolve from the selected game directory exactly as written.
 
 ### Windows on-demand startup
 
+Submit rendering actions, matrices, recipes, or preset previews directly on a configured deployment. The bridge
+uses the verified dedicated instance if it is already online. When it is stopped, the same request waits for the
+trusted startup handshake before submitting work. Follow the returned `vibris_job` handle for asynchronous jobs.
+If `STARTUP_PENDING` is returned before submission, retry the original work request. Status, discovery, completed
+local result access, and heartbeats never start the game or extend its idle lifetime. `vibris_ensure_runtime` remains
+available for an explicit startup. `recover_runtime` operates on the connected runtime's retained rollback state.
+
+The trusted startup manifest can set `"private_desktop": true` alongside its launcher entry. On Windows this starts
+the launcher and its children in a private Win32 desktop on `WinSta0`. The supervisor retains the desktop and
+launch job independently of any MCP connection. The current game remains in its original desktop when reused.
+Only an instance started by the private supervisor takes part in automatic idle exit. After five continuous idle
+minutes it normally saves and quits. The interval begins after queued work, execution, and MCP result writeback
+have settled. A request arriving during the final save waits for a fresh instance. An explicit planned restart
+preserves its usual drain and starts the replacement in the same private desktop. The next ordinary work request
+starts a new instance after an idle exit.
+
 `vibris_ensure_runtime` uses the bridge's local `--startup-config`. When `use_configured_restart_entry` is enabled,
 the batch path must match the dedicated game's `restart_executable`. The bridge confirms a batch only when the game
 that it launched responds to the Core handshake. It remembers the batch PID and creation time beside the startup guard

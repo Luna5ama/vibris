@@ -32,6 +32,10 @@ class VibrisBootstrap private constructor(
 
     fun pendingShadersRoot(): Path? = pendingShadersRootValue
 
+    fun managedIdleGeneration(): Long? = (service as? VibrisControlService)?.managedIdleGeneration()
+
+    fun beginManagedExit(generation: Long): Boolean = (service as? VibrisControlService)?.beginManagedExit(generation) == true
+
     @Throws(Failure::class)
     override fun close() {
         if (!closed.compareAndSet(false, true)) {

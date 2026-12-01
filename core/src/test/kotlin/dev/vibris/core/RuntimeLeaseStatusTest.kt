@@ -232,6 +232,44 @@ class RuntimeLeaseStatusTest {
     }
 
     @Test
+    fun idleExitRejectsAStaleGenerationAndClosesAdmissionAtomically() {
+        val runtime = RuntimeTestAdapter()
+        val pending = Files.createDirectories(temp.resolve("managed-idle")).toAbsolutePath()
+        val drained = CountDownLatch(2)
+        val engine = VibrisCoreEngine(pending, runtime, ShaderLink.transientLink(), ShaderLogSink.none(),
+            jobActivityObserver = object : JobActivityObserver {
+                override fun activityChanged(active: Boolean) = Unit
+                override fun queueIdle() { drained.countDown() }
+            },
+        )
+        try {
+            val before = requireNotNull(engine.managedIdleGeneration())
+            val reload = CompletableFuture<ReloadResult>()
+            runtime.reloadStages.add(reload)
+            val running = recordingSession()
+            engine.submit(running.session, loadJob("managed-idle-job", source(pending), false))
+            assertEquals(null, engine.managedIdleGeneration())
+            assertFalse(engine.beginManagedExit(before))
+            reload.complete(ReloadResult.success(EffectiveShaderSettings.empty(), emptyList()))
+            assertTrue(running.terminal.await(2, TimeUnit.SECONDS))
+            assertTrue(drained.await(2, TimeUnit.SECONDS))
+            val after = requireNotNull(engine.managedIdleGeneration())
+            assertEquals(before + 1, after)
+            engine.statusSnapshot()
+            assertEquals(after, engine.managedIdleGeneration())
+            assertFalse(engine.beginManagedExit(before))
+            assertTrue(engine.beginManagedExit(after))
+            assertFalse(engine.canAcceptJob())
+            val rejected = recordingSession()
+            engine.submit(rejected.session, loadJob("managed-idle-late", source(pending), false))
+            assertTrue(rejected.terminal.await(2, TimeUnit.SECONDS))
+            assertEquals(ErrorCode.ERROR_CODE_SERVER_NOT_AVAILABLE, rejected.messages.last().jobFailed.error.code)
+        } finally {
+            engine.close()
+        }
+    }
+
+    @Test
     fun gracefulRestartClosesAdmissionAndWaitsForAcceptedJobToFinish() {
         val runtime = RuntimeTestAdapter()
         val pending = temp.resolve("restart-pending").toAbsolutePath()
@@ -244,7 +282,7 @@ class RuntimeLeaseStatusTest {
         engine.submit(session(compiling, terminal), job("active-before-restart", source(pending)))
         assertTrue(compiling.await(2, TimeUnit.SECONDS))
 
-        val scheduled = engine.requestRestart(WORKSPACE_ID, "deploy new build")
+        val scheduled = requireNotNull(engine.requestRestart(WORKSPACE_ID, "deploy new build"))
         assertFalse(scheduled.alreadyScheduled)
         assertEquals(1, scheduled.status.remainingJobs)
         assertFalse(engine.canAcceptJob())

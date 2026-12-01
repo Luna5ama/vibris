@@ -126,11 +126,11 @@ private:
     class WorkspaceRuntime final {
     public:
         WorkspaceRuntime(WorkspaceBinding binding, std::string workspace_id, std::string server_address,
-            std::shared_ptr<grpc::Channel> startup_channel)
+            RuntimeStart& startup)
             : binding_(std::move(binding)),
               workspace_id_(std::move(workspace_id)),
               server_address_(std::move(server_address)),
-              startup_channel_(std::move(startup_channel)),
+              startup_(startup),
               process_id_(detail::generate_uuid()),
               source_handler_(binding_.root),
               artifact_link_(binding_.root, workspace_id_),
@@ -140,7 +140,12 @@ private:
                   }) {}
 
         ToolOutcome dispatch(std::string_view name, const Json& arguments) {
-            if (name == "vibris_preview_presets") return preview_presets(arguments);
+            if (name == "vibris_preview_presets") {
+                RuntimeWorkLease lifetime;
+                auto admission = startup_.prepare_work(lifetime);
+                if (std::holds_alternative<ToolFailure>(admission)) return admission;
+                return preview_presets(arguments, lifetime);
+            }
             if (name == "vibris_compare") return compare_images(binding_.root, arguments);
             if (name == "mcp_vibiris_nsight_analyze") {
                 return analyze_nsight_bundle(
@@ -155,6 +160,10 @@ private:
             if (name == "vibris_job") return job(arguments);
             if (name == "vibris_artifacts") return artifacts(arguments);
             if (name == "vibris_run_recipe" || name == "vibris_run_actions" || name == "vibris_run_matrix") {
+                RuntimeWorkLease lifetime;
+                const bool recovery = name == "vibris_run_recipe" && arguments.at("recipe") == "recover_runtime";
+                auto admission = startup_.prepare_work(lifetime, !recovery);
+                if (std::holds_alternative<ToolFailure>(admission)) return admission;
                 if (!wait_for_planned_restart()) {
                     return ToolFailure{"SERVER_RESTARTING",
                         "A planned Minecraft restart did not finish within five minutes. Retry this tool call; "
@@ -168,7 +177,7 @@ private:
                         (arguments.value("recipe", std::string{}) == "profile_matrix" ||
                          arguments.value("recipe", std::string{}) == "benchmark_ab" ||
                          arguments.value("recipe", std::string{}) == "compile_validate"));
-                if (durable) return start_durable_job(name, arguments);
+                if (durable) return start_durable_job(name, arguments, lifetime);
                 if (jobs_.running()) {
                     return ToolFailure{"DURABLE_WORKFLOW_BUSY",
                         "This MCP process already has a durable workflow worker for the worktree. "
@@ -313,7 +322,7 @@ private:
                 });
         }
 
-        ToolOutcome preview_presets(const Json& arguments) {
+        ToolOutcome preview_presets(const Json& arguments, const RuntimeWorkLease& lifetime) {
             Json filter = Json::object();
             if (arguments.contains("tags")) filter["tags"] = arguments["tags"];
             auto listed = list_presets(filter);
@@ -346,7 +355,7 @@ private:
                 {"actions", Json::array({{{"type", "wait_frames"}, {"frames", 32}},
                     {{"type", "take_screenshot"}, {"artifact_name", "preview"}, {"format", "png"}}})},
                 {"__vibris_preview", preview}};
-            return start_durable_job("vibris_run_matrix", matrix);
+            return start_durable_job("vibris_run_matrix", matrix, lifetime);
         }
 
         ToolOutcome with_scene(const Json& arguments, const SceneContinuation& continuation) {
@@ -455,7 +464,9 @@ private:
         }
 
         ToolOutcome job(const Json& arguments) {
-            return jobs_.control(arguments);
+            return jobs_.control(arguments, [this](RuntimeWorkLease& lifetime, bool needs_runtime) {
+                return startup_.prepare_work(lifetime, needs_runtime);
+            });
         }
 
         ToolOutcome artifacts(const Json& arguments) {
@@ -530,12 +541,12 @@ private:
                 });
         }
 
-        ToolOutcome start_durable_job(std::string_view name, const Json& arguments) {
+        ToolOutcome start_durable_job(std::string_view name, const Json& arguments, const RuntimeWorkLease& lifetime) {
             if (arguments.contains("presets")) {
                 control::ListPresetsRequest request;
                 return unary<control::ListPresetsResponse>(
                     [this, request](auto completion) { return client().list_presets(request, std::move(completion)); },
-                    [this, name, &arguments](const auto& response) -> ToolOutcome {
+                    [this, name, &arguments, &lifetime](const auto& response) -> ToolOutcome {
                         auto enriched = arguments;
                         enriched["__vibris_presets"] = Json::array();
                         std::optional<JobContext> first_config;
@@ -559,14 +570,14 @@ private:
                                 {"__vibris_preset", preset_json(preset)}});
                             if (!first_config) first_config = std::move(config);
                         }
-                        return jobs_.start(name, enriched, *first_config);
+                        return jobs_.start(name, enriched, *first_config, lifetime);
                     });
             }
-            return with_scene(arguments, [this, name, &arguments](const auto& config, const auto& preset) -> ToolOutcome {
+            return with_scene(arguments, [this, name, &arguments, &lifetime](const auto& config, const auto& preset) -> ToolOutcome {
                 auto enriched = arguments;
                 enriched["__vibris_scene_context"] = scene_json(preset.context());
                 enriched["__vibris_preset"] = preset_json(preset);
-                return jobs_.start(name, enriched, config);
+                return jobs_.start(name, enriched, config, lifetime);
             });
         }
 
@@ -617,7 +628,7 @@ private:
                     .process_instance_uuid = process_id_,
                     .pending_request_limit = pending_limit,
                     .unary_deadline = unary_wait,
-                    .channel = startup_channel_,
+                    .channel = startup_.channel(),
                 });
                 grpc_->start();
                 used_client_ = true;
@@ -649,7 +660,7 @@ private:
         WorkspaceBinding binding_;
         std::string workspace_id_;
         std::string server_address_;
-        std::shared_ptr<grpc::Channel> startup_channel_;
+        RuntimeStart& startup_;
         std::string process_id_;
         SourceHandler source_handler_;
         WorkspaceArtifactLink artifact_link_;
@@ -718,7 +729,7 @@ private:
             if (fs::equivalent(root, binding.root, error) && !error) return *runtime;
         }
         auto runtime = std::make_unique<WorkspaceRuntime>(
-            binding, WorkspaceIdentityStore(binding.identity_path).load_or_create(), server_address_, startup_.channel());
+            binding, WorkspaceIdentityStore(binding.identity_path).load_or_create(), server_address_, startup_);
         if (waits_interrupted_) runtime->interrupt_waits();
         auto* const result = runtime.get();
         workspaces_.emplace(binding.root, std::move(runtime));

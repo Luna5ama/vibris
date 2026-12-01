@@ -11,10 +11,14 @@
 
 namespace vibris::mcp {
 
+using RuntimeWorkLease = std::shared_ptr<void>;
+
 class RuntimeStart final {
 public:
     RuntimeStart(std::string address, std::filesystem::path deployment);
     [[nodiscard]] ToolOutcome ensure_online(const Json& arguments) const;
+    [[nodiscard]] ToolOutcome prepare_work(RuntimeWorkLease& lease, bool needs_runtime = true) const;
+    static int supervise_private_runtime(const std::filesystem::path& deployment);
     [[nodiscard]] std::shared_ptr<grpc::Channel> channel() const { return channel_; }
     void interrupt() noexcept { interrupted_.store(true); }
 
