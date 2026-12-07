@@ -705,16 +705,35 @@ bool start_private_supervisor(const Deployment& deployment, const fs::path& conf
     const auto size = GetModuleFileNameW(nullptr, self.data(), static_cast<DWORD>(self.size()));
     if (!size || size >= self.size()) return false;
     self.resize(size);
-    auto command = quote_git_argument(self) + L" --supervise-private-runtime " + quote_git_argument(config.native());
+    const auto command = quote_git_argument(self) + L" --supervise-private-runtime " + quote_git_argument(config.native());
     BOOL running_in_job = FALSE;
     if (!IsProcessInJob(GetCurrentProcess(), nullptr, &running_in_job)) return false;
-    DWORD flags = CREATE_NO_WINDOW | CREATE_SUSPENDED;
-    if (running_in_job) flags |= CREATE_BREAKAWAY_FROM_JOB;
+    JOBOBJECT_BASIC_LIMIT_INFORMATION limits{};
+    const bool have_limits = running_in_job &&
+        QueryInformationJobObject(nullptr, JobObjectBasicLimitInformation, &limits, sizeof(limits), nullptr);
+    // Silent breakaway and ordinary nested jobs both use normal process creation.
+    bool explicit_breakaway = have_limits && (limits.LimitFlags & JOB_OBJECT_LIMIT_BREAKAWAY_OK) &&
+        !(limits.LimitFlags & JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK);
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION child{};
-    if (!CreateProcessW(self.c_str(), command.data(), nullptr, nullptr, FALSE, flags,
-            nullptr, config.parent_path().c_str(), &startup, &child)) return false;
+    const auto directory = config.parent_path();
+    const auto create = [&] {
+        auto writable_command = command;
+        const DWORD flags = CREATE_NO_WINDOW | CREATE_SUSPENDED | (explicit_breakaway ? CREATE_BREAKAWAY_FROM_JOB : 0);
+        return CreateProcessW(self.c_str(), writable_command.data(), nullptr, nullptr, FALSE, flags,
+            nullptr, directory.c_str(), &startup, &child) ? ERROR_SUCCESS : GetLastError();
+    };
+    DWORD error = create();
+    if (explicit_breakaway && error == ERROR_ACCESS_DENIED) {
+        // The innermost job's limits need not describe the entire host hierarchy.
+        explicit_breakaway = false;
+        error = create();
+    }
+    if (error != ERROR_SUCCESS) {
+        SetLastError(error);
+        return false;
+    }
     const Handle process(child.hProcess);
     const Handle thread(child.hThread);
     try {
@@ -725,7 +744,9 @@ bool start_private_supervisor(const Deployment& deployment, const fs::path& conf
         temp += L".tmp";
         std::ofstream output(temp, std::ios::binary | std::ios::trunc);
         output << Json{{"helper", Json::array({child.dwProcessId, *created})}, {"receipt", receipt},
-            {"instance", path_utf8(fs::path(instance))}};
+            {"instance", path_utf8(fs::path(instance))}, {"host_in_job", running_in_job != FALSE},
+            {"host_job_limits", have_limits ? Json(limits.LimitFlags) : Json(nullptr)},
+            {"explicit_breakaway", explicit_breakaway}};
         output.close();
         if (!output || !MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
             throw std::runtime_error("Cannot persist the private desktop startup receipt.");

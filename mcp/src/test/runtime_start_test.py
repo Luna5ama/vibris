@@ -151,7 +151,43 @@ def wait_for_process_exit(pid):
         kernel.CloseHandle(process)
 
 
-def run_private(exe, fixture, root):
+@contextlib.contextmanager
+def non_breakaway_job():
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+    kernel.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.IsProcessInJob.argtypes = [wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
+    job = kernel.CreateJobObjectW(None, None)
+    if not job:
+        raise ctypes.WinError(ctypes.get_last_error())
+
+    def assign(client):
+        if not kernel.AssignProcessToJobObject(job, int(client.proc._handle)):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def contains(pid):
+        process = kernel.OpenProcess(0x1000, False, pid)
+        if not process:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            member = wintypes.BOOL()
+            if not kernel.IsProcessInJob(process, job, ctypes.byref(member)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            return bool(member.value)
+        finally:
+            kernel.CloseHandle(process)
+
+    try:
+        yield assign, contains
+    finally:
+        kernel.CloseHandle(job)
+
+
+def run_private(exe, fixture, root, restricted=False):
     import msvcrt
 
     game = root / 'private fixture game'
@@ -192,9 +228,14 @@ def run_private(exe, fixture, root):
     stopped = state / 'stopped'
     stop = state / 'exit'
     with contextlib.ExitStack() as stack:
+        if restricted:
+            assign_to_host, host_contains = stack.enter_context(non_breakaway_job())
         a, b = (Mcp(exe, address, manifest) for _ in workspaces)
         stack.callback(a.close)
         stack.callback(b.close)
+        if restricted:
+            for client in (a, b):
+                assign_to_host(client)
         try:
             for client, workspace in zip((a, b), workspaces):
                 assert_error(client.receive(client.tool(workspace, 'vibris_get_status')), 'SERVER_OFFLINE')
@@ -213,6 +254,9 @@ def run_private(exe, fixture, root):
                 assert_success(client.receive(request))
             assert launch_count() == 1
             first = assert_success(b.receive(b.tool(workspaces[1], timeout_ms=1000)))['process_id']
+            if restricted:
+                helper = json.loads((config / 'mcp-private-launch.json').read_bytes())['helper'][0]
+                assert host_contains(helper) and host_contains(first)
             assert window.read_text().splitlines()[0] == str(first)
             assert window.read_text().splitlines()[1].startswith('Vibris-')
             assert not desktop_windows(first), 'private game window appeared on the caller desktop'
@@ -232,6 +276,12 @@ def run_private(exe, fixture, root):
             completed = b.tool(workspaces[1], 'vibris_job', job_id=durable, operation='wait', timeout_ms=5000)
             assert assert_success(b.receive(completed))['workflow_state'] == 'completed'
             assert launch_count() == 1
+            if restricted:
+                b.close()
+                b = Mcp(exe, address, manifest)
+                stack.callback(b.close)
+                assign_to_host(b)
+                assert assert_success(b.receive(b.tool(workspaces[1], timeout_ms=1000)))['process_id'] == first
             stop.touch()
             await_condition(stopped.exists, 'private fixture did not exit after the caller left')
             result = b.tool(workspaces[1], 'vibris_job', job_id=durable, operation='result')
@@ -498,5 +548,8 @@ def run(exe, fixture, root):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="vibris-start-") as directory:
-        exercise = run_private if '--private' in sys.argv[3:] else run
-        exercise(Path(sys.argv[1]), Path(sys.argv[2]), Path(directory))
+        paths = Path(sys.argv[1]), Path(sys.argv[2]), Path(directory)
+        if '--private' in sys.argv[3:]:
+            run_private(*paths, restricted='--host-job' in sys.argv[3:])
+        else:
+            run(*paths)

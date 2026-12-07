@@ -60,6 +60,9 @@ available for an explicit startup. `recover_runtime` operates on the connected r
 The trusted startup manifest can set `"private_desktop": true` alongside its launcher entry. On Windows this starts
 the launcher and its children in a private Win32 desktop on `WinSta0`. The supervisor retains the desktop and
 launch job independently of any MCP connection. The current game remains in its original desktop when reused.
+When the Windows host requires its child processes to stay in its Job Object, the supervisor inherits that job
+and manages the game in a nested job. Closing a stdio connection leaves the supervisor running. Terminating
+the enclosing host job can also terminate the supervised game.
 Only an instance started by the private supervisor takes part in automatic idle exit. After five continuous idle
 minutes it normally saves and quits. The interval begins after queued work, execution, and MCP result writeback
 have settled. A request arriving during the final save waits for a fresh instance. An explicit planned restart

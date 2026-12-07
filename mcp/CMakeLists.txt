@@ -482,6 +482,10 @@ if(BUILD_TESTING)
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/src/test/runtime_start_test.py"
                 "$<TARGET_FILE:vibris-mcp>" "$<TARGET_FILE:vibris-stdio-v2-server>" --private)
         set_tests_properties(StdioPrivateRuntimeStartup PROPERTIES RUN_SERIAL TRUE TIMEOUT 80)
+        add_test(NAME StdioPrivateRuntimeHostJob
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/src/test/runtime_start_test.py"
+                "$<TARGET_FILE:vibris-mcp>" "$<TARGET_FILE:vibris-stdio-v2-server>" --private --host-job)
+        set_tests_properties(StdioPrivateRuntimeHostJob PROPERTIES RUN_SERIAL TRUE TIMEOUT 80)
     endif()
 
     if(VIBRIS_ENABLE_SANITIZERS AND VIBRIS_SANITIZER_RUNTIME_DIR)
