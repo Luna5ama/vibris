@@ -306,12 +306,20 @@ pauses for resume, or is cancelled, and includes the terminal result when one ex
 replayed. A retryable terminal child result pauses before checkpointing that step and is resubmitted on resume. A
 non-retryable child result terminalizes the durable job as `failed`; later steps are never executed.
 
-While an accepted child request is quiet, the MCP worker performs a low-frequency five-second Core status probe. An
-unreachable server is treated as a transient restart window, not proof that the job disappeared. If a reachable Core
-instance explicitly has no matching job, MCP classifies the old request as `SERVER_RESTARTED`, clears that child
-request, and safely resubmits the same durable step once. A second consecutive loss pauses the workflow and returns a
-`next_action` for explicit resume instead of waiting indefinitely. A restarted Core also answers an unknown
-`ResumeJob` with the same retryable terminal error; it never leaves the resume request unanswered.
+While an accepted request is quiet, MCP probes Core status every five seconds. An unreachable server leaves
+the request pending. On reconnect MCP sends `ResumeJob` for the accepted request ID. Core retains up to 128
+terminal requests for ten minutes. A cache miss can return `SERVER_RESTARTED` even when the JVM is unchanged.
+MCP resubmits that step once and pauses on a second loss. If this happens about ten minutes after `job_end`,
+check the game log for the original request ID and shader errors before retrying.
+
+On shader reload failure, the job and action receipts carry a summary of the first error. Core stores the full
+diagnostics in `shader.log` after the capture transaction releases the request directory. Look for the diagnostic
+artifact in `error.details.artifacts`. The error remains `shader_compile_failed` if log storage is unavailable.
+
+A 2.13 MB driver dump repeated in a load prelude, two cancelled actions and the job error exceeded the native
+4 MiB gRPC receive limit. Each resume replayed the same oversized message until expiry. Run
+`./gradlew :vibris-core:test --tests '*RuntimeLeaseStatusTest'` to check delivery size, complete log storage and
+cached replay for ordinary and deterministic captures.
 
 If the process stops, start the matching v2 service, inspect status and the job record, then request resume. A job that
 cannot prove a safe continuation returns a terminal failure with recovery guidance.

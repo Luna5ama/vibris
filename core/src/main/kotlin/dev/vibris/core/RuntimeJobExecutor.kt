@@ -37,7 +37,7 @@ internal class RuntimeJobExecutor @JvmOverloads constructor(
     runtime: VibrisRuntimeAdapter?,
     private val probe: CoreProbe,
     private val activator: SourceActivator,
-    private val shaderLogs: ShaderLogSink,
+    shaderLogs: ShaderLogSink,
     maxActions: Int = ServerConfiguration.DEFAULT_MAX_ACTIONS_PER_JOB,
     private val restorationTimeout: Duration = DEFAULT_RESTORATION_TIMEOUT,
     replayCaptureRoot: Path? = null,
@@ -52,6 +52,7 @@ internal class RuntimeJobExecutor @JvmOverloads constructor(
         this.runtime,
         probe,
         captures,
+        shaderLogs,
         this,
         NsightGpuTraceRunner(replayCaptureRoot, replayerRoot, bundledReplayJava),
     )
@@ -340,7 +341,7 @@ internal class RuntimeJobExecutor @JvmOverloads constructor(
             val reload = reload(job, config, progress, deadline)
             if (!reload.successful) {
                 activeStatePreserved = reload.activeStatePreserved
-                throw ShaderReloadFailure.create(shaderLogs, job, reload)
+                throw ShaderReloadFailure.create(reload)
             }
             successful = reload
             try {
@@ -378,7 +379,7 @@ internal class RuntimeJobExecutor @JvmOverloads constructor(
             if (!reload.activeStatePreserved && !reloadPreviousSource()) {
                 activator.markNotReady()
             }
-            throw ShaderReloadFailure.create(shaderLogs, job, reload)
+            throw ShaderReloadFailure.create(reload)
         }
         activeShaderLoadedAtUnixMs = System.currentTimeMillis()
         return reload
@@ -666,9 +667,6 @@ internal class RuntimeJobExecutor @JvmOverloads constructor(
         }
         return failurePhase
     }
-
-    fun deterministicReloadFailure(job: CoreJob, reload: ReloadResult): Failure =
-        ShaderReloadFailure.create(shaderLogs, job, reload)
 
     fun deterministicPhaseFailure(
         failure: DeterministicTemporalCaptureOutcome.Failure,
@@ -1438,7 +1436,11 @@ internal class RuntimeJobExecutor @JvmOverloads constructor(
             details,
         ).also { replacement -> suppressed.forEach(replacement::addSuppressed) }
 
-        fun withActionReceipts(actions: List<ActionReceipt>, preludes: List<ActionReceipt>): Failure = Failure(
+        fun withActionReceipts(
+            actions: List<ActionReceipt>,
+            preludes: List<ActionReceipt>,
+            artifacts: List<ArtifactMetadata> = this.artifacts,
+        ): Failure = Failure(
             code,
             message,
             artifacts,

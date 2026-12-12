@@ -6,6 +6,7 @@ import dev.vibris.api.RuntimeStatus
 import dev.vibris.protocol.v2.Action
 import dev.vibris.protocol.v2.ActionSequence
 import dev.vibris.protocol.v2.ActivateSource
+import dev.vibris.protocol.v2.ArtifactFormat
 import dev.vibris.protocol.v2.ClientMessage
 import dev.vibris.protocol.v2.ErrorCode
 import dev.vibris.protocol.v2.JobSpec
@@ -14,7 +15,9 @@ import dev.vibris.protocol.v2.LoadShader
 import dev.vibris.protocol.v2.PreparedSourceRef
 import dev.vibris.protocol.v2.ReceiptStatus
 import dev.vibris.protocol.v2.RecoverRuntimeRequest
+import dev.vibris.protocol.v2.ResetTemporalState
 import dev.vibris.protocol.v2.RestorePolicy
+import dev.vibris.protocol.v2.ResumeJob
 import dev.vibris.protocol.v2.RuntimePhase
 import dev.vibris.protocol.v2.SceneContext
 import dev.vibris.protocol.v2.ServerMessage
@@ -24,6 +27,8 @@ import dev.vibris.protocol.v2.SourceOrigin
 import dev.vibris.protocol.v2.StatusDetail
 import dev.vibris.protocol.v2.StatusWaitCondition
 import dev.vibris.protocol.v2.SubmitJob
+import dev.vibris.protocol.v2.TakeScreenshot
+import dev.vibris.protocol.v2.WaitFrames
 import dev.vibris.protocol.v2.WorkspaceOrigin
 import io.grpc.stub.StreamObserver
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -31,6 +36,8 @@ import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.ValueSource
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.UUID
@@ -42,6 +49,77 @@ import java.util.concurrent.TimeUnit
 class RuntimeLeaseStatusTest {
     @TempDir
     lateinit var temp: Path
+
+    @ParameterizedTest
+    @ValueSource(booleans = [false, true])
+    fun largeShaderFailureSurvivesScreenshotRollbackAndResume(deterministic: Boolean) {
+        val pending = Files.createDirectories(temp.resolve("pending"))
+        val artifacts = ArtifactManager(temp.resolve("artifacts"))
+        val runtime = RuntimeTestAdapter()
+        val diagnostic = "composite17: too many instructions\n" + "x".repeat(2_128_738) + "\nEND"
+        val request = loadJob("large-error", source(pending), false).toBuilder()
+        val sequence = request.submitJobBuilder.jobBuilder.actionSequenceBuilder
+        sequence.getActionsBuilder(0).prelude = true
+        if (deterministic) {
+            sequence.addActions(Action.newBuilder().setResetTemporalState(ResetTemporalState.getDefaultInstance()))
+        }
+        sequence.addActions(Action.newBuilder().setWaitFrames(WaitFrames.newBuilder().setFrameCount(368)))
+        sequence.addActions(Action.newBuilder().setTakeScreenshot(TakeScreenshot.newBuilder()
+            .setFormat(ArtifactFormat.ARTIFACT_FORMAT_PNG).setArtifactName("cloud.png")))
+
+        VibrisCoreEngine(pending, runtime, RetainingLink, artifacts).use { engine ->
+            val baseline = recordingSession()
+            engine.submit(baseline.session, loadJob("baseline", source(pending), false))
+            assertTrue(baseline.terminal.await(5, TimeUnit.SECONDS))
+            assertTrue(baseline.messages.last().hasJobCompleted())
+            runtime.reloads.add(ReloadResult.failurePreservingActiveState(EffectiveShaderSettings.empty(), listOf(
+                ReloadResult.Diagnostic(ReloadResult.Severity.ERROR, "composite17", 0, diagnostic),
+            )))
+            val original = recordingSession()
+            engine.submit(original.session, request.build())
+            assertTrue(original.terminal.await(5, TimeUnit.SECONDS))
+            val response = original.messages.last()
+            val failed = response.jobFailed
+            assertEquals(ErrorCode.ERROR_CODE_SHADER_COMPILE_FAILED, failed.error.code)
+            assertFalse(failed.error.retryable)
+            assertEquals(ReceiptStatus.RECEIPT_STATUS_OK, failed.restoration.status)
+            assertTrue(failed.error.message.startsWith("composite17: too many instructions"))
+            assertEquals(ReceiptStatus.RECEIPT_STATUS_FAILED, failed.preludeReceiptsList.single().status)
+            assertEquals(if (deterministic) 1 else 0, runtime.deterministicCaptureCalls)
+            assertEquals(sequence.actionsCount - 1, failed.actionReceiptsCount)
+            assertTrue(failed.actionReceiptsList.all { it.status == ReceiptStatus.RECEIPT_STATUS_CANCELLED })
+            assertTrue(response.serializedSize < 4 * 1024 * 1024, "Control response was ${response.serializedSize} bytes")
+            assertEquals(failed.artifactsList.single().relativePath, failed.error.logPath)
+            assertTrue(Files.readString(Path.of(failed.error.logPath)).contains(diagnostic))
+            assertEquals(0L, artifacts.reservedBytes())
+
+            val resumed = recordingSession()
+            val resume = request.setResumeJob(ResumeJob.newBuilder().setJobId(request.requestId)).build()
+            engine.resume(resumed.session, resume)
+            assertEquals(failed, resumed.messages.single().jobFailed)
+            assertEquals(1, engine.probe().executionCount(request.requestId))
+        }
+    }
+
+    @Test
+    fun shaderSummaryStaysValidWithoutLogStorage() {
+        val pending = Files.createDirectories(temp.resolve("pending"))
+        val runtime = RuntimeTestAdapter()
+        val diagnostic = "x".repeat(4095) + "\uD83D\uDEA7" + "y".repeat(4096)
+        runtime.reloads.add(ReloadResult.failure(listOf(
+            ReloadResult.Diagnostic(ReloadResult.Severity.ERROR, "program", 0, diagnostic),
+        )))
+        VibrisCoreEngine(pending, runtime, ShaderLink.transientLink(), ShaderLogSink.none()).use { engine ->
+            val original = recordingSession()
+            engine.submit(original.session, loadJob("no-storage", source(pending), false))
+            assertTrue(original.terminal.await(5, TimeUnit.SECONDS))
+            val failed = original.messages.last().jobFailed
+            assertEquals(ErrorCode.ERROR_CODE_SHADER_COMPILE_FAILED, failed.error.code)
+            assertEquals("x".repeat(4095) + " [truncated]", failed.error.message)
+            assertTrue(failed.artifactsList.isEmpty())
+            assertTrue(failed.error.logPath.isEmpty())
+        }
+    }
 
     @Test
     fun jobActivityObserverCoversOnlyActiveLeasesAndPairsConsecutiveJobs() {

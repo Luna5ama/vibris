@@ -29,6 +29,7 @@ internal class ActionJobExecutor(
     private val runtime: VibrisRuntimeAdapter,
     private val probe: CoreProbe,
     private val captures: CaptureJobExecutor,
+    private val shaderLogs: ShaderLogSink,
     private val owner: RuntimeJobExecutor,
     private val nsight: NsightGpuTraceRunner,
 ) {
@@ -197,10 +198,8 @@ internal class ActionJobExecutor(
                         throw deterministicContextFailure(outcome)
                     }
                     is DeterministicTemporalCaptureOutcome.ReloadRejected -> {
-                        diagnostics.addAll(outcome.reload.diagnostics)
-                        prepared.addDiagnostics(outcome.reload.diagnostics)
                         activeIndices = listOf(block.loadActionIndex)
-                        throw deterministicReloadFailure(job, outcome)
+                        throw deterministicReloadFailure(outcome)
                     }
                     is DeterministicTemporalCaptureOutcome.PlanningRejected -> {
                         activeIndices = listOf(block.captures.first().actionIndex)
@@ -617,7 +616,8 @@ internal class ActionJobExecutor(
             }
         } catch (failure: RuntimeJobExecutor.Failure) {
             val receipts = receiptBook.fail(failure, pendingCaptureIndices + activeIndices)
-            throw failure.withActionReceipts(receipts.actions, receipts.preludes)
+            val artifacts = ShaderReloadFailure.artifacts(shaderLogs, job, failure)
+            throw failure.withActionReceipts(receipts.actions, receipts.preludes, artifacts)
         } catch (exception: IOException) {
             val failure = CaptureJobExecutor.failure(exception)
             val receipts = receiptBook.fail(failure, pendingCaptureIndices + activeIndices)
@@ -847,14 +847,13 @@ internal class ActionJobExecutor(
     }
 
     private fun deterministicReloadFailure(
-        job: CoreJob,
         outcome: DeterministicTemporalCaptureOutcome.ReloadRejected,
     ): RuntimeJobExecutor.Failure = if (
         outcome.failure.kind == DeterministicTemporalCaptureOutcome.FailureKind.CANCELLED
     ) {
         owner.deterministicPhaseFailure(outcome.failure)
     } else {
-        owner.deterministicReloadFailure(job, outcome.reload)
+        ShaderReloadFailure.create(outcome.reload)
     }
 
     private fun CaptureProgramBuilder.ActionStep.actionIndices(): List<Int> =
