@@ -3,19 +3,21 @@ package dev.vibris.core
 import dev.vibris.protocol.v2.ActionSequence
 import dev.vibris.protocol.v2.JobSpec
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import kotlin.concurrent.thread
 
 /** Accessed only by the serial runtime worker, or after it has joined. */
 internal class RuntimeGpuAdmission(
     private val executable: String,
-    private val start: (List<String>) -> Process = { ProcessBuilder(it).redirectError(ProcessBuilder.Redirect.INHERIT).start() },
+    private val start: (List<String>) -> Process = { ProcessBuilder(it).start() },
 ) {
     private var guard: Process? = null
     private var mode = ""
@@ -56,14 +58,39 @@ internal class RuntimeGpuAdmission(
         System.getenv("VELA_GPU_WAIT_SECONDS")?.let { command += listOf("--wait-seconds", it) }
         System.getenv("VELA_GPU_MIN_FREE_MIB")?.let { command += listOf("--min-free-mib", it) }
         val child = start(command)
+        // Drain independently of stdout: a diagnostic can fill the pipe before the provider exits.
+        val errors = ByteArrayOutputStream()
+        val drain = thread(isDaemon = true, name = "vibris-gpu-stderr") {
+            try {
+                child.errorStream.use { stream ->
+                    val buffer = ByteArray(4096)
+                    while (true) {
+                        val size = stream.read(buffer)
+                        if (size < 0) break
+                        errors.write(buffer, 0, minOf(size, 4096 - errors.size()))
+                    }
+                }
+            } catch (_: java.io.IOException) {
+                // A cancelled job may close the pipe. Keep any prefix already read.
+            }
+        }
         val reader = CompletableFuture.supplyAsync { child.inputStream.bufferedReader().use { it.readLine() } }
         try {
             while (true) {
                 checkWaiting()
                 val line = try { reader.get(100, TimeUnit.MILLISECONDS) } catch (_: TimeoutException) { continue }
-                val reply = line?.let { Json.parseToJsonElement(it).jsonObject }
-                check(reply?.get("state")?.jsonPrimitive?.content == "held" && !reply["ticket"]?.jsonPrimitive?.content.isNullOrBlank()) {
-                    "GPU provider exited without granting $next admission"
+                val reply = line?.let(::providerReply)
+                val ticket = reply?.get("ticket") as? JsonPrimitive
+                if (reply?.get("state") != JsonPrimitive("held") ||
+                    ticket?.isString != true || ticket.content.isBlank()) {
+                    child.outputStream.close()
+                    val exit = if (child.waitFor(1, TimeUnit.SECONDS)) child.exitValue().toString() else "pending"
+                    drain.join(500)
+                    val stderr = errors.toString(Charsets.UTF_8).trim()
+                    val detail = (providerReply(stderr)?.get("error") as? JsonPrimitive)?.content ?: stderr.ifEmpty {
+                        line?.take(512) ?: "no provider diagnostic"
+                    }
+                    error("GPU provider did not grant $next admission (exit=$exit, job=${job.jobId}): $detail")
                 }
                 break
             }
@@ -86,6 +113,12 @@ internal class RuntimeGpuAdmission(
     }
 
     companion object {
+        private fun providerReply(text: String): JsonObject? = try {
+            Json.parseToJsonElement(text) as? JsonObject
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+
         fun discover(): RuntimeGpuAdmission? {
             System.getenv("VELA_GPU_PROVIDER")?.let { return RuntimeGpuAdmission(it) }
             val name = if (File.separatorChar == '\\') "vela-resource.exe" else "vela-resource"

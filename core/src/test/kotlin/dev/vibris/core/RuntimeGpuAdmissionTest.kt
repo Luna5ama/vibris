@@ -26,6 +26,67 @@ class RuntimeGpuAdmissionTest {
         assertEquals("timing", RuntimeGpuAdmission.modeFor(picture.toBuilder().setMatrix(matrix).build()))
     }
 
+    @Test fun failureCarriesExitAndBoundedStderrEvenWhenThePipeFills() {
+        val fixture = temp.resolve("FailedScope.java")
+        Files.writeString(fixture, """class FailedScope {
+            public static void main(String[] args) {
+                System.err.print("reserved_until=1234 note=playtest " + "x".repeat(256 * 1024));
+                System.exit(23);
+            }
+        }""")
+        val provider = RuntimeGpuAdmission("fixture") {
+            ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                fixture.toString()).start()
+        }
+        val picture = Action.newBuilder().setTakeScreenshot(TakeScreenshot.getDefaultInstance()).build()
+        val failure = assertThrows(IllegalStateException::class.java) {
+            provider.acquire(job(0, picture), 1, false) {}
+        }
+        val message = failure.message.orEmpty()
+        assertTrue(message.contains("functional") && message.contains("job=arm-0"))
+        assertTrue(message.contains("exit=23") && message.contains("reserved_until=1234 note=playtest"))
+        assertTrue(message.length < 4500)
+    }
+
+    @Test fun reservationReasonIsReadableFromProviderJson() {
+        val fixture = temp.resolve("Reserved.java")
+        Files.writeString(fixture, """class Reserved {
+            public static void main(String[] args) {
+                System.err.println("{\"error\":\"reserved_until=1234 note=\\\"playtest\\\"\"}");
+                System.exit(1);
+            }
+        }""")
+        val provider = RuntimeGpuAdmission("fixture") {
+            ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                fixture.toString()).start()
+        }
+        val timing = Action.newBuilder().setGetGpuMetrics(GetGpuMetrics.getDefaultInstance()).build()
+        val failure = assertThrows(IllegalStateException::class.java) {
+            provider.acquire(job(1, timing), 1, false) {}
+        }
+        assertTrue(failure.message.orEmpty().endsWith("reserved_until=1234 note=\"playtest\""))
+    }
+
+    @Test fun unexpectedReplyIsNeverAValidGrant() {
+        val fixture = temp.resolve("NotHeld.java")
+        Files.writeString(fixture, """class NotHeld {
+            public static void main(String[] args) throws Exception {
+                System.out.println("{\"state\":\"busy\"}");
+                while (System.in.read() != -1) {}
+            }
+        }""")
+        val provider = RuntimeGpuAdmission("fixture") {
+            ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                fixture.toString()).start()
+        }
+        val timing = Action.newBuilder().setGetGpuMetrics(GetGpuMetrics.getDefaultInstance()).build()
+        val failure = assertThrows(IllegalStateException::class.java) {
+            provider.acquire(job(1, timing), 1, false) {}
+        }
+        assertTrue(failure.message.orEmpty().contains("busy"))
+        assertTrue(failure.message.orEmpty().contains("exit=0"))
+    }
+
     @Test fun roundReusesOneGrantAndRejectsAnInterruptedContinuation() {
         val fixture = temp.resolve("Scope.java")
         Files.writeString(fixture, """class Scope {
