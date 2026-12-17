@@ -932,7 +932,11 @@ void typed_preset_discovery_and_request_scene() {
 
 void tool_metadata_is_request_scoped() {
     const vibris::mcp::ToolRegistry tools;
-    require(tools.definitions().size() == 12, "Tool registry did not expose exactly twelve tools.");
+    std::unordered_set<std::string> expected{
+        "vibris_get_status", "vibris_ensure_runtime", "vibris_restart", "vibris_list_presets",
+        "vibris_list_resources", "mcp_vibiris_nsight_analyze", "vibris_run_recipe", "vibris_run_actions",
+        "vibris_run_matrix", "vibris_job", "vibris_artifacts", "vibris_compare", "vibris_preview_presets",
+    };
     for (const auto& definition : tools.definitions()) {
         const auto name = definition.at("name").get<std::string>();
         const auto description = definition.at("description").get<std::string>();
@@ -945,9 +949,9 @@ void tool_metadata_is_request_scoped() {
             "Tool schema omitted required worktree_root.");
         require(definition.at("schema_version") == 2 && definition.contains("outputSchema"),
             "Tool metadata omitted the v2 output contract.");
-        require(name != "vibris_configure" && name != "vibris_get_config",
-            "Ambient configuration tool remained registered.");
+        require(expected.erase(name) == 1, "Unexpected or duplicate tool: " + name);
     }
+    require(expected.empty(), "Tool registry omitted an expected tool.");
 }
 
 void resource_lists_are_empty() {
